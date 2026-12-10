@@ -13,7 +13,11 @@ Citra
 grayscale
 tangkapan_kamera
 camo_kamera_hp.py
+train_pipeline.py
+train_dl_pipeline.py
+esp32
 model_augmented_penataan_sepatu.pkl
+/package-lock.json
 README.md
 requirements.txt
 frontend/node_modules

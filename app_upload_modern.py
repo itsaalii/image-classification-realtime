@@ -40,6 +40,10 @@ from dl_model_utils import (
     load_dl_bundle,
     predict_dl_bgr,
 )
+from human_presence_gate import (
+    HumanExitGate,
+    YoloHumanDetector,
+)
 
 # ==============================================================================
 # 1. MEMUAT BUNDLE MODEL MACHINE LEARNING & DEEP LEARNING
@@ -99,6 +103,57 @@ if os.path.exists(DL_BUNDLE_PATH):
 else:
     print(f"[!] Peringatan: File model Deep Learning '{os.path.basename(DL_BUNDLE_PATH)}' belum ada.")
 
+yolo_detector = None
+yolo_available = False
+yolo_error = None
+
+try:
+    print("[+] Memuat detektor keberadaan manusia YOLO (untuk Auto-Scan Exit-Trigger)...")
+    _detector = YoloHumanDetector(device='cpu')
+    _detector.ensure_loaded()
+    yolo_detector = _detector
+    yolo_available = True
+    print(f"[+] YOLO Gate Aktif: {yolo_detector.model_name} (conf={yolo_detector.conf_threshold:.2f}, imgsz={yolo_detector.imgsz})")
+except Exception as yolo_err:
+    yolo_error = str(yolo_err)
+    print(f"[!] Peringatan: Gagal memuat YOLO detector ({yolo_err}). Auto-Scan YOLO tidak tersedia.")
+
+_human_gates_lock = threading.Lock()
+_human_gates: dict[str, tuple[HumanExitGate, float]] = {}
+
+def _get_or_create_human_gate(
+    session_id: str,
+    enter_frames: int = 2,
+    exit_settle_sec: float = 1.0,
+    trigger_on_initial: bool = True,
+) -> HumanExitGate:
+    if yolo_detector is None:
+        raise RuntimeError(f"Detektor manusia YOLO belum siap: {yolo_error or 'ultralytics tidak tersedia'}")
+    sid = (session_id or 'default').strip()[:80] or 'default'
+    now = time.time()
+    with _human_gates_lock:
+        # Bersihkan sesi lama bila jumlah sesi melebihi batas
+        if len(_human_gates) > 64:
+            stale = [k for k, (_, ts) in _human_gates.items() if now - ts > 1800]
+            for k in stale:
+                _human_gates.pop(k, None)
+        entry = _human_gates.get(sid)
+        if entry is None:
+            gate = HumanExitGate(
+                detector=yolo_detector,
+                enter_frames=enter_frames,
+                exit_settle_sec=exit_settle_sec,
+                trigger_on_initial=trigger_on_initial,
+            )
+            _human_gates[sid] = (gate, now)
+            return gate
+        gate, _ = entry
+        gate.enter_frames = max(1, int(enter_frames))
+        gate.exit_settle_sec = max(0.1, float(exit_settle_sec))
+        gate.trigger_on_initial = bool(trigger_on_initial)
+        _human_gates[sid] = (gate, now)
+        return gate
+
 # ==============================================================================
 # 2. EKSTRAKSI 43 FITUR DOMAIN-INVARIANT (SHARED MODULE feature_extractor.py)
 # ==============================================================================
@@ -131,6 +186,7 @@ def health():
         'model_loaded': True,
         'ml_loaded': True,
         'dl_loaded': dl_bundle is not None,
+        'yolo_loaded': yolo_available,
     })
 
 @app.route('/api/info', methods=['GET'])
@@ -172,6 +228,13 @@ def model_info():
                 'embed_dim': dl_embed_dim,
             },
         },
+        'yolo_human_gate': {
+            'available': yolo_available,
+            'model_name': yolo_detector.model_name if yolo_detector is not None else None,
+            'conf_threshold': yolo_detector.conf_threshold if yolo_detector is not None else None,
+            'imgsz': yolo_detector.imgsz if yolo_detector is not None else None,
+            'error': yolo_error,
+        },
     })
 
 def _encode_thumb_b64(img_bgr) -> str:
@@ -180,6 +243,24 @@ def _encode_thumb_b64(img_bgr) -> str:
     img_thumb = cv2.resize(img_bgr, (max(1, int(w * scale)), max(1, int(h * scale))))
     _, buffer = cv2.imencode('.jpg', img_thumb)
     return base64.b64encode(buffer).decode('utf-8')
+
+def _detect_human_or_none(img_bgr):
+    """Deteksi keberadaan manusia pada citra BGR; kembalikan hasil jika ada manusia."""
+    if not yolo_available or yolo_detector is None:
+        return None
+    det = yolo_detector.detect_person(img_bgr)
+    return det if det.person_detected else None
+
+def _human_blocked_response(det):
+    return jsonify({
+        'error': (
+            f"Manusia terdeteksi ({det.person_count} orang). "
+            "Klasifikasi dan suara tidak dijalankan saat ada manusia."
+        ),
+        'human_detected': True,
+        'person_count': int(det.person_count),
+        'boxes': det.boxes,
+    }), 409
 
 def run_inference_on_bgr(img_bgr, start_time=None, method='ml'):
     """Jalankan inferensi menggunakan metode terbaik ML (Ensemble 43 Fitur) atau DL (ViT-Small)."""
@@ -268,12 +349,152 @@ def predict():
     if img_bgr is None:
         return jsonify({'error': 'Citra tidak ditemukan atau format tidak didukung (harus JPG/PNG/WEBP)'}), 400
 
+    human_det = _detect_human_or_none(img_bgr)
+    if human_det is not None:
+        return _human_blocked_response(human_det)
+
     try:
         return jsonify(run_inference_on_bgr(img_bgr, start_time, method=method or 'ml'))
     except ValueError as ve:
         return jsonify({'error': str(ve)}), 400
     except Exception as e:
         return jsonify({'error': f'Gagal menjalankan inferensi: {str(e)}'}), 500
+
+def _parse_bool_flag(val, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
+
+@app.route('/api/human-gate/evaluate', methods=['POST', 'OPTIONS'])
+def human_gate_evaluate():
+    """
+    Evaluasi keberadaan manusia pada frame menggunakan YOLO (kelas 'person').
+    Klasifikasi sepatu hanya dijalankan otomatis jika manusia telah masuk lalu
+    benar-benar meninggalkan frame (atau 1x pemeriksaan awal saat area kosong).
+    """
+    if request.method == 'OPTIONS':
+        return '', 200
+
+    if not yolo_available or yolo_detector is None:
+        return jsonify({
+            'error': f"Detektor manusia YOLO tidak tersedia: {yolo_error or 'ultralytics belum terpasang'}"
+        }), 503
+
+    start_time = time.time()
+    payload_json = request.get_json(silent=True) if request.is_json else None
+    img_bgr = None
+
+    if 'file' in request.files:
+        file = request.files['file']
+        if file.filename != '':
+            img_bgr = load_image_exif_bgr(file.read())
+    elif isinstance(payload_json, dict) and 'image' in payload_json:
+        b64_str = payload_json['image']
+        if ',' in b64_str:
+            b64_str = b64_str.split(',', 1)[1]
+        img_bgr = load_image_exif_bgr(base64.b64decode(b64_str))
+
+    if img_bgr is None:
+        return jsonify({'error': 'Frame citra tidak ditemukan atau format tidak valid'}), 400
+
+    src = payload_json if isinstance(payload_json, dict) else request.form
+    session_id = src.get('session_id') or request.args.get('session_id') or 'default'
+    method = src.get('method') or request.args.get('method') or ('dl' if dl_bundle is not None else 'ml')
+    auto_classify = _parse_bool_flag(src.get('auto_classify') or request.args.get('auto_classify'), True)
+    should_reset = _parse_bool_flag(src.get('reset') or request.args.get('reset'), False)
+    trigger_on_initial = _parse_bool_flag(src.get('trigger_on_initial') or request.args.get('trigger_on_initial'), True)
+
+    try:
+        enter_frames = int(src.get('enter_frames') or request.args.get('enter_frames') or 2)
+    except (TypeError, ValueError):
+        enter_frames = 2
+    try:
+        exit_settle_sec = float(src.get('exit_settle_sec') or request.args.get('exit_settle_sec') or 1.0)
+    except (TypeError, ValueError):
+        exit_settle_sec = 1.0
+
+    if not auto_classify:
+        det = yolo_detector.detect_person(img_bgr)
+        return jsonify({
+            'gate': {
+                'state': 'person_present' if det.person_detected else 'idle',
+                'previous_state': 'idle',
+                'triggered': False,
+                'person_detected': bool(det.person_detected),
+                'person_count': int(det.person_count),
+                'max_confidence': float(det.max_confidence),
+                'boxes': det.boxes,
+                'exit_remaining_sec': 0.0,
+                'detection_ms': int(det.inference_ms),
+                'frame_width': int(det.frame_width),
+                'frame_height': int(det.frame_height),
+            },
+            'predicted': False,
+            'prediction': None,
+        })
+
+    gate = _get_or_create_human_gate(
+        session_id=session_id,
+        enter_frames=enter_frames,
+        exit_settle_sec=exit_settle_sec,
+        trigger_on_initial=trigger_on_initial,
+    )
+    if should_reset:
+        gate.reset()
+
+    gate_eval = gate.evaluate(img_bgr)
+    gate_payload = {
+        'state': gate_eval.state,
+        'previous_state': gate_eval.state,
+        'triggered': bool(gate_eval.should_predict),
+        'person_detected': bool(gate_eval.person_detected),
+        'person_count': int(gate_eval.person_count),
+        'max_confidence': float(gate_eval.max_confidence),
+        'boxes': gate_eval.boxes,
+        'exit_remaining_sec': round(float(gate_eval.exit_remaining_sec), 2),
+        'detection_ms': int(gate_eval.detection_ms),
+        'frame_width': int(gate_eval.frame_width),
+        'frame_height': int(gate_eval.frame_height),
+    }
+
+    if not gate_eval.should_predict or gate_eval.person_detected:
+        return jsonify({
+            'gate': gate_payload,
+            'predicted': False,
+            'prediction': None,
+        })
+
+    try:
+        prediction = run_inference_on_bgr(img_bgr, start_time, method=method)
+    except ValueError as ve:
+        return jsonify({'error': str(ve)}), 400
+    except Exception as e:
+        return jsonify({'error': f'Gagal menjalankan inferensi: {str(e)}'}), 500
+
+    gate.mark_predicted()
+    gate_payload['state'] = gate.state
+
+    return jsonify({
+        'gate': gate_payload,
+        'predicted': True,
+        'prediction': prediction,
+    })
+
+@app.route('/api/human-gate/reset', methods=['POST', 'OPTIONS'])
+def human_gate_reset():
+    if request.method == 'OPTIONS':
+        return '', 200
+    payload_json = request.get_json(silent=True) if request.is_json else None
+    src = payload_json if isinstance(payload_json, dict) else request.form
+    session_id = (src.get('session_id') or request.args.get('session_id') or 'default').strip() or 'default'
+    with _human_gates_lock:
+        entry = _human_gates.get(session_id)
+        if entry is not None:
+            entry[0].reset()
+            _human_gates[session_id] = (entry[0], time.time())
+    return jsonify({'success': True, 'session_id': session_id})
 
 # ==============================================================================
 # 3B. INTEGRASI ESP32-CAM UNIVERSAL (PROXY HTTP + UDP AUTO-DISCOVERY)
@@ -650,6 +871,10 @@ def esp32_capture_and_predict():
     img_bgr = load_image_exif_bgr(raw_bytes)
     if img_bgr is None:
         return jsonify({'error': 'Frame dari ESP32 bukan gambar JPEG yang valid'}), 502
+
+    human_det = _detect_human_or_none(img_bgr)
+    if human_det is not None:
+        return _human_blocked_response(human_det)
 
     # 2. Jalankan model klasifikasi penataan sepatu (ML atau DL)
     try:

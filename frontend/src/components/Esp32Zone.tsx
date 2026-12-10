@@ -21,18 +21,19 @@ import {
   fetchEsp32Status,
   fetchEsp32CaptureBlob,
   captureAndPredictEsp32,
-  classifyImage,
+  evaluateHumanGate,
+  resetHumanGate,
   setEsp32Led,
 } from '../services/api';
-import {
-  MotionSettleTracker,
-  type MotionScanState,
-} from '../utils/motionDetector';
+import { HumanBoxOverlay } from './HumanBoxOverlay';
+import { stopAlertAudio } from '../services/sound';
 import type {
   Esp32DeviceInfo,
   Esp32StatusResponse,
   PredictionResponse,
   ModelMethod,
+  HumanGateState,
+  HumanBoundingBox,
 } from '../types';
 
 const ESP32_URL_STORAGE_KEY = 'shoesense_esp32_url_v1';
@@ -78,7 +79,13 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   const [isAutoScan, setIsAutoScan] = useState<boolean>(false);
   const [streamFps, setStreamFps] = useState<number>(0);
   const [hasLiveFrame, setHasLiveFrame] = useState<boolean>(false);
-  const [scanMotionState, setScanMotionState] = useState<MotionScanState | 'analyzing'>('initial');
+  const [scanGateState, setScanGateState] = useState<HumanGateState | 'analyzing'>('initial');
+  const [isPersonDetected, setIsPersonDetected] = useState<boolean>(false);
+  const [personCount, setPersonCount] = useState<number>(0);
+  const [personBoxes, setPersonBoxes] = useState<HumanBoundingBox[]>([]);
+  const [frameSize, setFrameSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [exitRemainingSec, setExitRemainingSec] = useState<number>(0);
+  const [yoloError, setYoloError] = useState<string | null>(null);
 
   const [discoveredDevices, setDiscoveredDevices] = useState<Esp32DeviceInfo[]>([]);
   const [statusInfo, setStatusInfo] = useState<Esp32StatusResponse | null>(null);
@@ -89,11 +96,10 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   const [liveStatus, setLiveStatus] = useState<'rapi' | 'berantakan' | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const motionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const objectPreviewUrlRef = useRef<string | null>(null);
   const isStreamingRef = useRef<boolean>(false);
   const isAutoScanRef = useRef<boolean>(false);
-  const scanMotionStateRef = useRef<MotionScanState | 'analyzing'>('initial');
+  const scanGateStateRef = useRef<HumanGateState | 'analyzing'>('initial');
   const streamPausedRef = useRef<boolean>(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const inFlightFrameRef = useRef<Promise<void> | null>(null);
@@ -101,17 +107,23 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   const esp32UrlRef = useRef<string>(esp32Url);
   const autoScanBusyRef = useRef<boolean>(false);
   const lastAutoLedStateRef = useRef<'on' | 'off' | null>(null);
-  const motionTrackerRef = useRef<MotionSettleTracker>(
-    new MotionSettleTracker({ settleMs: 600, heartbeatMs: 45000 })
+  const [gateSessionId] = useState<string>(
+    () => `web-esp32-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
+  const resetGateNextRef = useRef<boolean>(true);
+  const lastYoloErrorToastRef = useRef<number>(0);
+
+  const isHumanPresent =
+    isStreaming &&
+    (isPersonDetected || personCount > 0 || scanGateState === 'person_present');
 
   useEffect(() => {
     isAutoScanRef.current = isAutoScan;
   }, [isAutoScan]);
 
   useEffect(() => {
-    scanMotionStateRef.current = scanMotionState;
-  }, [scanMotionState]);
+    scanGateStateRef.current = scanGateState;
+  }, [scanGateState]);
 
   useEffect(() => {
     esp32UrlRef.current = esp32Url;
@@ -191,14 +203,20 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       setIsStreaming(false);
       setIsAutoScan(false);
       setStreamFps(0);
-      setScanMotionState('initial');
-      motionTrackerRef.current.reset();
+      setScanGateState('initial');
+      setIsPersonDetected(false);
+      setPersonCount(0);
+      setPersonBoxes([]);
+      setExitRemainingSec(0);
+      setYoloError(null);
+      resetGateNextRef.current = true;
+      void resetHumanGate(gateSessionId);
 
       if (preserveLastFrame && latestFrameBlobRef.current) {
         setObjectPreview(latestFrameBlobRef.current);
       }
     },
-    [setObjectPreview]
+    [setObjectPreview, gateSessionId]
   );
 
   // Bersihkan resource saat unmount
@@ -307,9 +325,9 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
         inFlightFrameRef.current = null;
 
         if (!isStreamingRef.current) break;
-        // Saat Auto-Scan dalam kondisi diam (idle), perlambat polling /capture agar ESP32 hemat daya & Wi-Fi
+        // Saat Auto-Scan dalam kondisi area kosong (idle), perlambat polling /capture agar ESP32 hemat daya & Wi-Fi
         const pollDelayMs =
-          isAutoScanRef.current && scanMotionStateRef.current === 'idle' ? 450 : 35;
+          isAutoScanRef.current && scanGateStateRef.current === 'idle' ? 450 : 35;
         await new Promise((r) => window.setTimeout(r, pollDelayMs));
       }
     };
@@ -317,36 +335,65 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     void runLoop();
   }, [drawBlobToCanvas, showToast, stopRealtimeStream]);
 
-  // Auto-Scan Realtime berbasis Deteksi Perubahan Citra + Settle Delay
+  // Loop Deteksi Manusia YOLO (Kotak Bounding Box selalu aktif saat stream berjalan;
+  // klasifikasi otomatis hanya dijalankan saat Auto-Scan aktif setelah manusia keluar)
   useEffect(() => {
-    if (!isStreaming || !isAutoScan) {
+    if (!isStreaming) {
       autoScanBusyRef.current = false;
-      motionTrackerRef.current.reset();
+      resetGateNextRef.current = true;
+      void resetHumanGate(gateSessionId);
       return;
+    }
+
+    if (!isAutoScan) {
+      resetGateNextRef.current = true;
+      void resetHumanGate(gateSessionId);
     }
 
     const intervalId = window.setInterval(async () => {
       if (autoScanBusyRef.current || isLoading || streamPausedRef.current) return;
       const blob = latestFrameBlobRef.current;
-      const liveCanvas = canvasRef.current;
-      const scratch = motionCanvasRef.current;
-      if (!blob || !liveCanvas || !scratch) return;
-
-      const evalRes = motionTrackerRef.current.evaluate(liveCanvas, scratch, Date.now());
-      setScanMotionState(evalRes.state);
-
-      if (!evalRes.shouldPredict) return;
+      if (!blob) return;
 
       autoScanBusyRef.current = true;
-      setScanMotionState('analyzing');
+      const shouldReset = isAutoScan ? resetGateNextRef.current : false;
+      if (isAutoScan) {
+        resetGateNextRef.current = false;
+      }
+
       try {
-        const file = new File([blob], `esp32_live_${Date.now()}.jpg`, {
-          type: blob.type || 'image/jpeg',
+        const evalRes = await evaluateHumanGate(blob, {
+          sessionId: gateSessionId,
+          method: modelMethod,
+          autoClassify: isAutoScan,
+          reset: shouldReset,
         });
-        const res = await classifyImage(file, modelMethod);
+
+        const humanNow = Boolean(
+          evalRes.gate.person_detected ||
+            evalRes.gate.person_count > 0 ||
+            evalRes.gate.state === 'person_present'
+        );
+
+        setYoloError(null);
+        setIsPersonDetected(Boolean(evalRes.gate.person_detected));
+        setPersonCount(evalRes.gate.person_count);
+        setPersonBoxes(evalRes.gate.boxes || []);
+        setFrameSize({
+          width: evalRes.gate.frame_width || 0,
+          height: evalRes.gate.frame_height || 0,
+        });
+        setExitRemainingSec(evalRes.gate.exit_remaining_sec);
+        setScanGateState(evalRes.gate.state);
+
+        if (humanNow) {
+          stopAlertAudio();
+        }
+
+        if (!isAutoScan || humanNow || !evalRes.predicted || !evalRes.prediction) return;
+
+        const res = evalRes.prediction;
         syncStatusFromResult(res);
-        motionTrackerRef.current.markPredicted(evalRes.signature, Date.now());
-        setScanMotionState('idle');
 
         if (autoLedSync) {
           const desiredLed: 'on' | 'off' = res.is_rapi ? 'off' : 'on';
@@ -368,8 +415,17 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
             }
           }
         }
-      } catch {
-        // Abaikan error sementara saat auto-scan
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Deteksi manusia YOLO gagal';
+        setYoloError(msg);
+        const now = Date.now();
+        if (now - lastYoloErrorToastRef.current > 8000) {
+          lastYoloErrorToastRef.current = now;
+          showToast(
+            `${msg}. Pastikan backend Python terbaru sudah dijalankan ulang.`,
+            'error'
+          );
+        }
       } finally {
         autoScanBusyRef.current = false;
       }
@@ -378,7 +434,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [isStreaming, isAutoScan, isLoading, autoLedSync, pauseStreamAndWait, syncStatusFromResult, modelMethod]);
+  }, [isStreaming, isAutoScan, isLoading, autoLedSync, pauseStreamAndWait, syncStatusFromResult, modelMethod, gateSessionId, showToast]);
 
   const handleDiscover = async () => {
     setIsDiscovering(true);
@@ -531,6 +587,11 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
 
   // Ambil snapshot dari {ESP32_URL}/capture lewat backend Python, jalankan model, & kirim sinyal LED
   const handleCaptureAndPredict = async () => {
+    if (isHumanPresent) {
+      stopAlertAudio();
+      showToast('Manusia terdeteksi di kamera ESP32 — klasifikasi dan suara ditunda hingga area kosong.', 'info');
+      return;
+    }
     const targetUrl = esp32Url.trim() || DEFAULT_ESP32_URL;
     onStartLoading();
     const resume = await pauseStreamAndWait();
@@ -581,7 +642,8 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       }
 
       onPredictionResult(res, res.esp32_url || targetUrl);
-      motionTrackerRef.current.reset();
+      resetGateNextRef.current = true;
+      void resetHumanGate(gateSessionId);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal mengambil dan memprediksi foto ESP32';
       showToast(msg, 'error');
@@ -595,7 +657,6 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
 
   return (
     <section className="bg-white/80 backdrop-blur-xl border border-emerald-200/70 rounded-2xl shadow-emerald-soft p-5 sm:p-6 flex flex-col justify-between gap-4 h-full min-h-[460px]">
-      <canvas ref={motionCanvasRef} className="hidden" />
       <div className="flex flex-col gap-4">
         {/* Header Panel */}
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -614,26 +675,32 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300">
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    isAutoScan && scanMotionState === 'moving'
+                    yoloError
+                      ? 'bg-rose-500 animate-pulse'
+                      : personCount > 0 || (isAutoScan && scanGateState === 'person_present')
                       ? 'bg-amber-500 animate-pulse'
-                      : isAutoScan && scanMotionState === 'settling'
+                      : isAutoScan && scanGateState === 'waiting_exit'
                       ? 'bg-sky-500 animate-pulse'
-                      : isAutoScan && scanMotionState === 'idle'
+                      : isAutoScan && scanGateState === 'idle'
                       ? 'bg-emerald-600'
                       : 'bg-red-500 animate-pulse'
                   }`}
                 />
-                {isAutoScan
-                  ? scanMotionState === 'analyzing'
+                {yoloError
+                  ? 'YOLO Offline (Restart Backend)'
+                  : isAutoScan
+                  ? scanGateState === 'analyzing'
                     ? 'Auto-Scan • Memindai AI...'
-                    : scanMotionState === 'moving'
-                    ? 'Auto-Scan • Gerakan Terdeteksi'
-                    : scanMotionState === 'settling'
-                    ? 'Auto-Scan • Menunggu Stabil...'
-                    : scanMotionState === 'idle'
-                    ? `Hemat Daya (Diam)${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
-                    : `Auto-Scan${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
-                  : `LIVE${streamFps > 0 ? ` • ${streamFps} FPS` : ' • Menghubungkan...'}`}
+                    : scanGateState === 'person_present'
+                    ? `Auto-Scan • Manusia (${personCount}) Tunda`
+                    : scanGateState === 'waiting_exit'
+                    ? `Auto-Scan • Keluar (${exitRemainingSec.toFixed(1)}s)...`
+                    : scanGateState === 'idle'
+                    ? `YOLO Siaga (Kosong)${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
+                    : `YOLO Memeriksa Awal${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
+                  : personCount > 0
+                  ? `LIVE • Manusia (${personCount})${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`
+                  : `LIVE • YOLO Aktif${streamFps > 0 ? ` • ${streamFps} FPS` : ''}`}
               </span>
             ) : (
               <span
@@ -759,6 +826,14 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
               isStreaming && hasLiveFrame ? 'block' : 'hidden'
             }`}
           />
+          {isStreaming && hasLiveFrame && (
+            <HumanBoxOverlay
+              boxes={personBoxes}
+              frameWidth={frameSize.width}
+              frameHeight={frameSize.height}
+              fit="contain"
+            />
+          )}
 
           {isStreaming && !hasLiveFrame && (
             <div className="flex flex-col items-center justify-center gap-2 p-5 text-center">
@@ -884,8 +959,11 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
             onClick={() =>
               setIsAutoScan((prev) => {
                 const next = !prev;
+                resetGateNextRef.current = true;
+                setScanGateState('initial');
                 if (!next) {
-                  setScanMotionState('initial');
+                  setPersonCount(0);
+                  setExitRemainingSec(0);
                 }
                 return next;
               })
@@ -1010,7 +1088,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       <div className="pt-3 border-t border-emerald-100">
         <button
           type="button"
-          disabled={isLoading || isDiscovering}
+          disabled={isLoading || isDiscovering || isHumanPresent}
           onClick={handleCaptureAndPredict}
           className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-600 via-green-600 to-teal-500 hover:from-emerald-500 hover:via-green-500 hover:to-teal-400 active:scale-[0.99] text-white font-semibold text-sm shadow-md shadow-emerald-600/25 hover:shadow-emerald-glow transition-all duration-200 flex items-center justify-center gap-2.5 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
         >
@@ -1018,6 +1096,11 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
             <>
               <RefreshCw className="w-4 h-4 animate-spin" />
               <span>Mengambil Snapshot &amp; Memprediksi...</span>
+            </>
+          ) : isHumanPresent ? (
+            <>
+              <AlertTriangle className="w-4 h-4" />
+              <span>Manusia Terdeteksi • Klasifikasi &amp; Suara Ditunda</span>
             </>
           ) : (
             <>

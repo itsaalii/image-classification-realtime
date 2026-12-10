@@ -2,6 +2,7 @@ import type {
   PredictionResponse,
   ModelInfo,
   ModelMethod,
+  HumanGateEvalResponse,
   Esp32DiscoveryResponse,
   Esp32StatusResponse,
 } from '../types';
@@ -146,4 +147,70 @@ export async function setEsp32Led(
     throw new Error(data.error || 'Gagal mengirim perintah LED ke ESP32');
   }
   return data;
+}
+
+export async function evaluateHumanGate(
+  frame: File | Blob,
+  options: {
+    sessionId: string;
+    method?: ModelMethod;
+    autoClassify?: boolean;
+    reset?: boolean;
+    enterFrames?: number;
+    exitSettleSec?: number;
+    triggerOnInitial?: boolean;
+  }
+): Promise<HumanGateEvalResponse> {
+  const formData = new FormData();
+  const fileObj =
+    frame instanceof File
+      ? frame
+      : new File([frame], `frame_${Date.now()}.jpg`, { type: frame.type || 'image/jpeg' });
+  formData.append('file', fileObj);
+  formData.append('session_id', options.sessionId);
+  formData.append('method', options.method ?? 'dl');
+  if (options.autoClassify !== undefined) {
+    formData.append('auto_classify', options.autoClassify ? '1' : '0');
+  }
+  if (options.reset) {
+    formData.append('reset', '1');
+  }
+  if (options.enterFrames !== undefined) {
+    formData.append('enter_frames', String(options.enterFrames));
+  }
+  if (options.exitSettleSec !== undefined) {
+    formData.append('exit_settle_sec', String(options.exitSettleSec));
+  }
+  if (options.triggerOnInitial !== undefined) {
+    formData.append('trigger_on_initial', options.triggerOnInitial ? '1' : '0');
+  }
+
+  const startTime = performance.now();
+  const res = await fetchWithLocalFallback('/api/human-gate/evaluate', {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new Error(errorData.error || `Gagal mengevaluasi deteksi manusia YOLO (${res.status})`);
+  }
+
+  const data: HumanGateEvalResponse = await res.json();
+  if (data.prediction) {
+    data.prediction.inference_time_ms =
+      data.prediction.inference_time_ms ?? Math.round(performance.now() - startTime);
+    if (!data.prediction.prediksi) {
+      data.prediction.prediksi = data.prediction.is_rapi ? 'rapi' : 'berantakan';
+    }
+  }
+  return data;
+}
+
+export async function resetHumanGate(sessionId: string): Promise<void> {
+  await fetchWithLocalFallback('/api/human-gate/reset', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId }),
+  }).catch(() => {});
 }

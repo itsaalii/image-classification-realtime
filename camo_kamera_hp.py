@@ -40,7 +40,8 @@ import soundfile as sf
 import sounddevice as sd
 from datetime import datetime
 
-from feature_extractor import center_crop_square_resize, extract_43_features
+from feature_extractor import extract_43_features
+from human_presence_gate import HumanExitGate, YoloHumanDetector
 
 # Path default file audio notifikasi
 DEFAULT_AUDIO_FILENAME = 'ElevenLabs_2026-11-30T16_04_28_Mona - Storyteller_pvc_s50_sim75_v4.mp3'
@@ -80,100 +81,10 @@ extract_24_features = extract_features_for_camo
 extract_48_features = extract_features_for_camo
 
 # ==============================================================================
-# 2B. DETEKTOR PERUBAHAN CITRA & SETTLE DELAY (HEMAT CPU SAAT STATIS)
+# 2B. GERBANG DETEKSI KEBERADAAN MANUSIA YOLO (HUMAN EXIT-TRIGGER)
 # ==============================================================================
-def extract_roi_signature_64(img_bgr: np.ndarray) -> np.ndarray:
-    """Ekstrak signature 64x64 grayscale halus dari area ROI 1:1 tengah frame."""
-    roi_64 = center_crop_square_resize(img_bgr, size=64)
-    gray = cv2.cvtColor(roi_64, cv2.COLOR_BGR2GRAY)
-    return cv2.GaussianBlur(gray, (5, 5), 0)
-
-
-class MotionSettleGate:
-    """
-    Gerbang deteksi perubahan citra berbasis pola:
-    Initial -> Idle <-> Moving -> Settling -> 1x Inference -> Idle.
-    """
-
-    def __init__(
-        self,
-        pixel_diff_threshold: int = 18,
-        changed_ratio_threshold: float = 0.025,
-        settle_sec: float = 0.6,
-        heartbeat_sec: float = 45.0,
-    ):
-        self.pixel_diff_threshold = int(pixel_diff_threshold)
-        self.changed_ratio_threshold = float(changed_ratio_threshold)
-        self.settle_sec = float(settle_sec)
-        self.heartbeat_sec = float(heartbeat_sec)
-        self.reference_sig: np.ndarray | None = None
-        self.prev_sig: np.ndarray | None = None
-        self.stable_since: float | None = None
-        self.last_predicted_at: float = 0.0
-        self.state: str = "initial"
-
-    def reset(self) -> None:
-        self.reference_sig = None
-        self.prev_sig = None
-        self.stable_since = None
-        self.last_predicted_at = 0.0
-        self.state = "initial"
-
-    def mark_predicted(self, signature: np.ndarray | None, now: float | None = None) -> None:
-        if now is None:
-            now = time.time()
-        if signature is not None:
-            self.reference_sig = signature
-            self.prev_sig = signature
-        self.stable_since = None
-        self.last_predicted_at = now
-        self.state = "idle"
-
-    def _changed_ratio(self, sig_a: np.ndarray, sig_b: np.ndarray) -> float:
-        diff = cv2.absdiff(sig_a, sig_b)
-        return float(np.mean(diff > self.pixel_diff_threshold))
-
-    def evaluate(self, frame_bgr: np.ndarray, now: float | None = None):
-        if now is None:
-            now = time.time()
-        sig = extract_roi_signature_64(frame_bgr)
-
-        if self.reference_sig is None:
-            self.prev_sig = sig
-            self.state = "initial"
-            return True, "initial", 1.0, sig
-
-        change_from_ref = self._changed_ratio(sig, self.reference_sig)
-        change_from_prev = (
-            self._changed_ratio(sig, self.prev_sig)
-            if self.prev_sig is not None
-            else change_from_ref
-        )
-        self.prev_sig = sig
-
-        if change_from_prev > self.changed_ratio_threshold:
-            self.stable_since = None
-            self.state = "moving"
-            return False, "moving", change_from_ref, sig
-
-        if change_from_ref > self.changed_ratio_threshold:
-            if self.stable_since is None:
-                self.stable_since = now
-            self.state = "settling"
-            settled = (now - self.stable_since) >= self.settle_sec
-            return settled, "settling", change_from_ref, sig
-
-        self.stable_since = None
-        self.state = "idle"
-
-        if (
-            self.heartbeat_sec > 0
-            and self.last_predicted_at > 0
-            and (now - self.last_predicted_at) >= self.heartbeat_sec
-        ):
-            return True, "idle", change_from_ref, sig
-
-        return False, "idle", change_from_ref, sig
+# Menggantikan perbandingan selisih matriks piksel (frame diff):
+# klasifikasi hanya dijalankan setelah manusia masuk lalu meninggalkan frame.
 
 
 # ==============================================================================
@@ -273,7 +184,7 @@ class AudioAlarmNotifier:
 # ==============================================================================
 # 5. APLIKASI UTAMA LIVE TRACKING, AUDIO ALARM & SNAPSHOT
 # ==============================================================================
-def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=None, use_motion_gate=True):
+def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=None, use_human_gate=True):
     os.makedirs('tangkapan_kamera', exist_ok=True)
     bundle = load_extratrees_bundle()
     
@@ -281,6 +192,20 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     scaler = bundle['scaler']
     fitur_cols = bundle['fitur_cols']
     optimal_th = float(bundle.get('optimal_threshold', 0.48))
+
+    yolo_detector = None
+    human_gate = None
+    if use_human_gate:
+        print("[+] Memuat detektor manusia YOLO untuk pemicu exit-trigger...")
+        yolo_detector = YoloHumanDetector(device='cpu')
+        yolo_detector.ensure_loaded()
+        human_gate = HumanExitGate(
+            detector=yolo_detector,
+            enter_frames=2,
+            exit_settle_sec=1.0,
+            trigger_on_initial=True,
+        )
+        print(f"[+] YOLO Gate Aktif: {yolo_detector.model_name} (conf={yolo_detector.conf_threshold:.2f}, imgsz={yolo_detector.imgsz})")
     
     # Inisialisasi engine notifikasi audio ElevenLabs
     audio_notifier = AudioAlarmNotifier(audio_path)
@@ -342,14 +267,13 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     live_raw_prob_rapi = 0.5
     live_smooth_prob_rapi = 0.5
     live_latency = 0.0
-    live_scan_state = "initial" if use_motion_gate else "live"
-    alpha_smoothing = 0.35 # Bobot Exponential Moving Average (untuk mode kontinu --no-motion-gate)
-    motion_gate = MotionSettleGate(
-        pixel_diff_threshold=18,
-        changed_ratio_threshold=0.025,
-        settle_sec=0.6,
-        heartbeat_sec=45.0,
-    )
+    live_scan_state = "initial" if use_human_gate else "live"
+    live_person_detected = False
+    live_person_count = 0
+    live_person_boxes = []
+    live_exit_remaining = 0.0
+    gate_reset_requested = False
+    alpha_smoothing = 0.35 # Bobot Exponential Moving Average (untuk mode kontinu --no-human-gate)
 
     # Variabel Snapshot [SPACE] & Tampilan Bersih [C]
     is_frozen = False
@@ -360,25 +284,36 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
     frozen_color = (0, 200, 0)
     
     def live_predictor_worker():
-        nonlocal has_first_prediction, live_raw_prob_rapi, live_smooth_prob_rapi, live_latency, live_scan_state
+        nonlocal has_first_prediction, live_raw_prob_rapi, live_smooth_prob_rapi
+        nonlocal live_latency, live_scan_state, live_person_detected, live_person_count, live_person_boxes
+        nonlocal live_exit_remaining, gate_reset_requested
         while is_running:
             frame_to_process = None
-            frozen_now = False
+            do_reset = False
             with lock:
-                frozen_now = is_frozen
-                if not frozen_now and latest_frame is not None:
+                if gate_reset_requested:
+                    do_reset = True
+                    gate_reset_requested = False
+                if not is_frozen and latest_frame is not None:
                     frame_to_process = latest_frame.copy()
-                    
+
+            if do_reset and human_gate is not None:
+                human_gate.reset()
+
             if frame_to_process is not None:
-                sig = None
                 should_predict = True
-                if use_motion_gate:
+                if use_human_gate and human_gate is not None:
+                    gate_eval = human_gate.evaluate(frame_to_process, time.time())
                     with lock:
-                        should_predict, scan_state, _, sig = motion_gate.evaluate(frame_to_process, time.time())
-                        live_scan_state = scan_state
+                        live_scan_state = gate_eval.state
+                        live_person_detected = gate_eval.person_detected
+                        live_person_count = gate_eval.person_count
+                        live_person_boxes = list(gate_eval.boxes)
+                        live_exit_remaining = gate_eval.exit_remaining_sec
+                    should_predict = gate_eval.should_predict and (not gate_eval.person_detected)
 
                 if should_predict:
-                    if use_motion_gate:
+                    if use_human_gate:
                         with lock:
                             live_scan_state = "analyzing"
                     t0 = time.time()
@@ -391,22 +326,23 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
                         
                         with lock:
                             live_raw_prob_rapi = raw_prob
-                            if use_motion_gate or not has_first_prediction:
-                                # Pada mode motion-gate, hasil tiap perubahan stabil dipakai langsung agar tidak tertahan EMA frame lama
+                            if use_human_gate or not has_first_prediction:
+                                # Pada mode YOLO exit-gate, hasil tiap selesai exit dipakai langsung
                                 live_smooth_prob_rapi = raw_prob
                                 has_first_prediction = True
                             else:
                                 live_smooth_prob_rapi = (alpha_smoothing * raw_prob) + ((1.0 - alpha_smoothing) * live_smooth_prob_rapi)
                             live_latency = dur
-                            if use_motion_gate:
-                                motion_gate.mark_predicted(sig, time.time())
+                            if use_human_gate and human_gate is not None:
+                                human_gate.mark_predicted(time.time())
                                 live_scan_state = "idle"
+                                live_exit_remaining = 0.0
                     except Exception as e:
                         if not hasattr(live_predictor_worker, '_has_printed_err'):
                             print(f"[!] Warning di live predictor: {e}")
                             live_predictor_worker._has_printed_err = True
                     
-            time.sleep(0.10 if use_motion_gate else 0.08)
+            time.sleep(0.10 if use_human_gate else 0.08)
 
     pred_thread = threading.Thread(target=live_predictor_worker, daemon=True)
     pred_thread.start()
@@ -438,15 +374,29 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
             curr_raw_prob = live_raw_prob_rapi
             curr_latency = live_latency
             curr_scan_state = live_scan_state
+            curr_person_detected = live_person_detected
+            curr_person_count = live_person_count
+            curr_person_boxes = list(live_person_boxes)
+            curr_exit_rem = live_exit_remaining
 
         # Evaluasi Status Klasifikasi (mulai setelah frame pertama diprediksi)
         curr_is_rapi = True if not curr_ready else (curr_smooth_prob >= optimal_th)
+        curr_human_present = use_human_gate and (
+            curr_person_detected or curr_person_count > 0 or curr_scan_state == "person_present"
+        )
+        curr_gate_waiting = use_human_gate and curr_scan_state in ("waiting_exit", "analyzing")
         now = time.time()
         
         # ----------------------------------------------------------------------
         # LOGIKA PERHITUNGAN DURASI TIDAK RAPI & PEMICU SUARA ALARM
         # ----------------------------------------------------------------------
-        if curr_ready and not is_frozen:
+        if curr_human_present or curr_gate_waiting:
+            # Saat ada manusia (atau menunggu area steril), hentikan suara dan tunda alarm
+            if audio_notifier.is_playing:
+                audio_notifier.stop()
+            tidak_rapi_start_time = None
+            alarm_triggered = False
+        elif curr_ready and not is_frozen:
             if not curr_is_rapi:
                 # Kondisi: PENATAAN TIDAK RAPI (BERANTAKAN)
                 if tidak_rapi_start_time is None:
@@ -491,15 +441,23 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
             with lock:
-                motion_gate.reset()
-                live_scan_state = "initial" if use_motion_gate else "live"
+                gate_reset_requested = True
+                live_scan_state = "initial" if use_human_gate else "live"
+                live_person_detected = False
+                live_person_count = 0
+                live_person_boxes = []
+                live_exit_remaining = 0.0
             continue
         elif key == 32: # SPACE -> Toggle Freeze / Snapshot
             with lock:
                 is_frozen = not is_frozen
-                if not is_frozen and use_motion_gate:
-                    motion_gate.reset()
+                if not is_frozen and use_human_gate:
+                    gate_reset_requested = True
                     live_scan_state = "initial"
+                    live_person_detected = False
+                    live_person_count = 0
+                    live_person_boxes = []
+                    live_exit_remaining = 0.0
             if is_frozen:
                 frozen_frame = frame.copy()
                 snap_is_rapi = curr_smooth_prob >= optimal_th
@@ -531,8 +489,11 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
             status_txt = "DIMATIKAN (MUTE)" if is_muted else "DIAKTIFKAN (UNMUTE)"
             print(f"[🔔] Status Notifikasi Suara: {status_txt}")
         elif key in [ord('t'), ord('T')]: # Tes Pemutaran Suara
-            print(f"[🔊] Menguji coba pemutaran audio notifikasi: '{os.path.basename(audio_notifier.audio_path)}'...")
-            audio_notifier.play_async()
+            if curr_human_present:
+                print("[!] Manusia terdeteksi di kamera — pemutaran suara dinonaktifkan saat ada manusia.")
+            else:
+                print(f"[🔊] Menguji coba pemutaran audio notifikasi: '{os.path.basename(audio_notifier.audio_path)}'...")
+                audio_notifier.play_async()
 
         # ----------------------------------------------------------------------
         # RENDERING HUD PADA DISPLAY
@@ -541,6 +502,28 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
         h, w, _ = display_frame.shape
 
         if not is_clean_view:
+            # Tampilkan bounding box manusia dari YOLO saat tidak dalam mode freeze
+            if not is_frozen and curr_person_boxes:
+                for box in curr_person_boxes:
+                    bx1 = int(max(0, box['x1']))
+                    by1 = int(max(0, box['y1']))
+                    bx2 = int(min(w - 1, box['x2']))
+                    by2 = int(min(h - 1, box['y2']))
+                    cv2.rectangle(display_frame, (bx1, by1), (bx2, by2), (0, 180, 255), 3)
+                    label_txt = f"MANUSIA {box['conf']:.0%}"
+                    (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
+                    label_y = max(th + 8, by1)
+                    cv2.rectangle(display_frame, (bx1, label_y - th - 8), (bx1 + tw + 10, label_y), (0, 165, 255), -1)
+                    cv2.putText(
+                        display_frame,
+                        label_txt,
+                        (bx1 + 5, label_y - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.58,
+                        (15, 15, 15),
+                        2,
+                    )
+
             # Panduan sudut area analisis ROI 1:1 di tengah frame (sesuai center-crop model)
             roi_side = min(h, w)
             rx0 = (w - roi_side) // 2
@@ -576,10 +559,10 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
                 live_label = "PENATAAN RAPI" if live_is_rapi else "PENATAAN BERANTAKAN"
                 
                 scan_state_map = {
-                    "initial": "INIT",
-                    "idle": "IDLE (Hemat CPU)",
-                    "moving": "GERAKAN",
-                    "settling": "TUNGGU STABIL",
+                    "initial": "INIT YOLO",
+                    "idle": "AREA KOSONG (Siaga)",
+                    "person_present": f"MANUSIA ({curr_person_count}) - TUNDA",
+                    "waiting_exit": f"TUNGGU KELUAR ({curr_exit_rem:.1f}s)",
                     "analyzing": "ANALISIS AI",
                     "live": "KONTINU",
                 }
@@ -598,6 +581,12 @@ def run_camo_app(default_cam_idx=None, initial_alarm_duration=5.0, audio_path=No
                 if audio_notifier.is_muted:
                     alarm_hud_text = f"[ALARM MUTE] Suara dinonaktifkan. Tekan [M] untuk mengaktifkan | Target: {alarm_duration_sec:.1f}s"
                     cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (160, 160, 160), 1)
+                elif curr_human_present:
+                    alarm_hud_text = "[MANUSIA TERDETEKSI] Klasifikasi & suara alarm ditunda hingga area kosong"
+                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 190, 255), 1)
+                elif curr_gate_waiting:
+                    alarm_hud_text = f"[MENUNGGU KELUAR {curr_exit_rem:.1f}s] Menunda alarm hingga klasifikasi ulang selesai"
+                    cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 210, 80), 1)
                 elif live_is_rapi:
                     alarm_hud_text = f"[ALARM SIAGA] Pemicu: {alarm_duration_sec:.1f}s tidak rapi | Status: RAPI (Aman)"
                     cv2.putText(display_frame, alarm_hud_text, (25, 108), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 220, 180), 1)
@@ -673,7 +662,7 @@ if __name__ == '__main__':
     parser.add_argument('-c', '--cam-idx', type=int, default=None, help="Index nomor kamera (misal 0, 1, 2)")
     parser.add_argument('-d', '--durasi-alarm', type=float, default=5.0, help="Rentang waktu deteksi tidak rapi sebelum alarm berbunyi (default: 5.0 detik)")
     parser.add_argument('-a', '--audio', type=str, default=None, help="Path ke file audio notifikasi mp3 kustom")
-    parser.add_argument('--no-motion-gate', action='store_true', help="Nonaktifkan filter perubahan citra (prediksi kontinu tiap frame)")
+    parser.add_argument('--no-human-gate', '--no-motion-gate', dest='no_human_gate', action='store_true', help="Nonaktifkan gerbang deteksi manusia YOLO (prediksi kontinu tiap frame)")
     
     args, unknown = parser.parse_known_args()
     
@@ -684,5 +673,5 @@ if __name__ == '__main__':
         default_cam_idx=cam_index,
         initial_alarm_duration=durasi_alarm,
         audio_path=args.audio,
-        use_motion_gate=not args.no_motion_gate,
+        use_human_gate=not args.no_human_gate,
     )

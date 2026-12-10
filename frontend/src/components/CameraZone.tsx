@@ -14,19 +14,15 @@ import {
   CheckCircle2,
   Music,
 } from 'lucide-react';
-import { classifyImage, launchCamoApp } from '../services/api';
-import {
-  MotionSettleTracker,
-  extractCenterGrayscale64,
-  type MotionScanState,
-} from '../utils/motionDetector';
+import { evaluateHumanGate, launchCamoApp, resetHumanGate } from '../services/api';
+import { HumanBoxOverlay } from './HumanBoxOverlay';
 import {
   playAlertAudio,
   stopAlertAudio,
   setAlertAudioMuted,
   isAlertAudioPlaying,
 } from '../services/sound';
-import type { PredictionResponse, ModelMethod } from '../types';
+import type { PredictionResponse, ModelMethod, HumanGateState, HumanBoundingBox } from '../types';
 
 interface CameraZoneProps {
   onCaptureFrame: (file: File) => Promise<void>;
@@ -54,27 +50,48 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
   const [isAlarmPlaying, setIsAlarmPlaying] = useState<boolean>(false);
   const [lastScanStatus, setLastScanStatus] = useState<'rapi' | 'berantakan' | null>(null);
   const [lastScanTime, setLastScanTime] = useState<string | null>(null);
-  const [scanMotionState, setScanMotionState] = useState<MotionScanState | 'analyzing'>('initial');
+  const [scanGateState, setScanGateState] = useState<HumanGateState | 'analyzing'>('initial');
+  const [isPersonDetected, setIsPersonDetected] = useState<boolean>(false);
+  const [personCount, setPersonCount] = useState<number>(0);
+  const [personBoxes, setPersonBoxes] = useState<HumanBoundingBox[]>([]);
+  const [frameSize, setFrameSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [exitRemainingSec, setExitRemainingSec] = useState<number>(0);
+  const [yoloError, setYoloError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const motionCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const autoScanTimerRef = useRef<number | null>(null);
   const autoScanBusyRef = useRef<boolean>(false);
-  const motionTrackerRef = useRef<MotionSettleTracker>(
-    new MotionSettleTracker({ settleMs: 600, heartbeatMs: 45000 })
+  const lastYoloErrorToastRef = useRef<number>(0);
+  const [gateSessionId] = useState<string>(
+    () => `web-camera-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
+  const resetGateNextRef = useRef<boolean>(true);
   const unorganizedStartRef = useRef<number | null>(null);
   const hasTriggeredAlarmRef = useRef<boolean>(false);
   const alarmStartedAtRef = useRef<number>(0);
+
+  const isHumanPresent =
+    isCameraActive &&
+    (isPersonDetected || personCount > 0 || scanGateState === 'person_present');
+  const isGatePaused =
+    isHumanPresent ||
+    (isCameraActive &&
+      isAutoScan &&
+      (scanGateState === 'waiting_exit' || scanGateState === 'analyzing'));
+
+  const isHumanPresentRef = useRef<boolean>(false);
+  useEffect(() => {
+    isHumanPresentRef.current = isHumanPresent;
+  }, [isHumanPresent]);
 
   // Sinkronisasi status deteksi saat ada hasil baru dari Jepret (Snapshot)
   useEffect(() => {
     if (latestResult) {
       setLastScanStatus(latestResult.is_rapi ? 'rapi' : 'berantakan');
       setLastScanTime(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-      if (latestResult.is_rapi) {
+      if (latestResult.is_rapi || isHumanPresentRef.current) {
         unorganizedStartRef.current = null;
         hasTriggeredAlarmRef.current = false;
         alarmStartedAtRef.current = 0;
@@ -120,9 +137,15 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       autoScanTimerRef.current = null;
     }
     setIsAutoScan(false);
-    setScanMotionState('initial');
+    setScanGateState('initial');
+    setIsPersonDetected(false);
+    setPersonCount(0);
+    setPersonBoxes([]);
+    setExitRemainingSec(0);
+    setYoloError(null);
     autoScanBusyRef.current = false;
-    motionTrackerRef.current.reset();
+    resetGateNextRef.current = true;
+    void resetHumanGate(gateSessionId);
     setTidakRapiDuration(0);
     unorganizedStartRef.current = null;
     hasTriggeredAlarmRef.current = false;
@@ -139,7 +162,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     }
     setIsCameraActive(false);
     showToast('Kamera dimatikan. Riwayat deteksi terakhir tetap tersimpan.', 'info');
-  }, [showToast]);
+  }, [showToast, gateSessionId]);
 
   // Menyalakan stream kamera
   const startCamera = async (overrideDeviceId?: string) => {
@@ -165,8 +188,13 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       }
 
       setIsCameraActive(true);
-      motionTrackerRef.current.reset();
-      setScanMotionState('initial');
+      resetGateNextRef.current = true;
+      setScanGateState('initial');
+      setIsPersonDetected(false);
+      setPersonCount(0);
+      setPersonBoxes([]);
+      setExitRemainingSec(0);
+      setYoloError(null);
       await fetchDevices();
       showToast('Kamera live berhasil diaktifkan!', 'success');
     } catch (err) {
@@ -217,23 +245,28 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
 
   // Handler klik tombol manual "Jepret & Analisis"
   const handleManualCapture = async () => {
+    if (isHumanPresent) {
+      stopAlertAudio();
+      setIsAlarmPlaying(false);
+      showToast('Manusia terdeteksi di kamera — klasifikasi dan suara ditunda hingga area kosong.', 'info');
+      return;
+    }
     const file = captureFrameToFile();
     if (!file) {
       showToast('Gagal menangkap frame kamera. Pastikan video aktif.', 'error');
       return;
-    }
-    if (videoRef.current && motionCanvasRef.current) {
-      const sig = extractCenterGrayscale64(videoRef.current, motionCanvasRef.current);
-      if (sig) {
-        motionTrackerRef.current.markPredicted(sig);
-        setScanMotionState('idle');
-      }
     }
     await onCaptureFrame(file);
   };
 
   // Tes putar audio alert (dengan anti-dobel)
   const handleTestAudio = () => {
+    if (isHumanPresent) {
+      stopAlertAudio();
+      setIsAlarmPlaying(false);
+      showToast('Manusia terdeteksi di kamera — suara dinonaktifkan saat ada manusia.', 'info');
+      return;
+    }
     const played = playAlertAudio();
     if (played) {
       setIsAlarmPlaying(true);
@@ -259,68 +292,113 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     }
   };
 
-  // Auto-Scan Loop berbasis Deteksi Perubahan Citra + Settle Delay
+  // Loop Deteksi Manusia YOLO (Kotak Bounding Box selalu aktif saat kamera menyala;
+  // klasifikasi otomatis hanya dijalankan saat Auto-Scan aktif setelah manusia keluar)
   useEffect(() => {
-    if (!isAutoScan || !isCameraActive) {
+    if (!isCameraActive) {
       if (autoScanTimerRef.current) {
         window.clearInterval(autoScanTimerRef.current);
         autoScanTimerRef.current = null;
       }
       autoScanBusyRef.current = false;
-      motionTrackerRef.current.reset();
+      resetGateNextRef.current = true;
+      void resetHumanGate(gateSessionId);
       return;
+    }
+
+    if (!isAutoScan) {
+      resetGateNextRef.current = true;
+      void resetHumanGate(gateSessionId);
     }
 
     const intervalId = window.setInterval(async () => {
       if (isLoading || autoScanBusyRef.current) return;
-      const video = videoRef.current;
-      const scratch = motionCanvasRef.current;
-      if (!video || !scratch) return;
-
-      const evalRes = motionTrackerRef.current.evaluate(video, scratch, Date.now());
-      setScanMotionState(evalRes.state);
-
-      if (!evalRes.shouldPredict) return;
-
       const file = captureFrameToFile();
       if (!file) return;
 
       autoScanBusyRef.current = true;
-      setScanMotionState('analyzing');
+      const shouldReset = isAutoScan ? resetGateNextRef.current : false;
+      if (isAutoScan) {
+        resetGateNextRef.current = false;
+      }
+
       try {
-        const data = await classifyImage(file, modelMethod);
-        const isRapi = data.is_rapi;
+        const evalRes = await evaluateHumanGate(file, {
+          sessionId: gateSessionId,
+          method: modelMethod,
+          autoClassify: isAutoScan,
+          reset: shouldReset,
+        });
 
-        // Update status deteksi secara real-time
-        setLastScanStatus(isRapi ? 'rapi' : 'berantakan');
-        setLastScanTime(
-          new Date().toLocaleTimeString('id-ID', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-          })
+        const humanNow = Boolean(
+          evalRes.gate.person_detected ||
+            evalRes.gate.person_count > 0 ||
+            evalRes.gate.state === 'person_present'
         );
+        const gateWaitingNow = isAutoScan && evalRes.gate.state === 'waiting_exit';
 
-        motionTrackerRef.current.markPredicted(evalRes.signature, Date.now());
-        setScanMotionState('idle');
+        setYoloError(null);
+        setIsPersonDetected(Boolean(evalRes.gate.person_detected));
+        setPersonCount(evalRes.gate.person_count);
+        setPersonBoxes(evalRes.gate.boxes || []);
+        setFrameSize({
+          width: evalRes.gate.frame_width || 0,
+          height: evalRes.gate.frame_height || 0,
+        });
+        setExitRemainingSec(evalRes.gate.exit_remaining_sec);
+        setScanGateState(evalRes.gate.state);
 
-        const now = Date.now();
-        if (!isRapi) {
-          // Kondisi Tidak Rapi: mulai timer bila belum berjalan & audio tidak sedang aktif
-          if (!unorganizedStartRef.current && !hasTriggeredAlarmRef.current && !isAlertAudioPlaying()) {
-            unorganizedStartRef.current = now;
-          }
-        } else {
-          // Kondisi Kembali Rapi: Reset waktu dan hentikan alarm seketika
+        if (humanNow || gateWaitingNow) {
           unorganizedStartRef.current = null;
           hasTriggeredAlarmRef.current = false;
           alarmStartedAtRef.current = 0;
           setTidakRapiDuration(0);
-          setIsAlarmPlaying(false);
-          stopAlertAudio();
+          if (humanNow) {
+            stopAlertAudio();
+            setIsAlarmPlaying(false);
+          }
         }
-      } catch {
-        // Abaikan kesalahan koneksi sementara pada auto-scan
+
+        if (isAutoScan && !humanNow && evalRes.predicted && evalRes.prediction) {
+          const isRapi = evalRes.prediction.is_rapi;
+
+          // Update status deteksi secara real-time
+          setLastScanStatus(isRapi ? 'rapi' : 'berantakan');
+          setLastScanTime(
+            new Date().toLocaleTimeString('id-ID', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            })
+          );
+
+          const now = Date.now();
+          if (!isRapi) {
+            // Kondisi Tidak Rapi: mulai timer bila belum berjalan & audio tidak sedang aktif
+            if (!unorganizedStartRef.current && !hasTriggeredAlarmRef.current && !isAlertAudioPlaying()) {
+              unorganizedStartRef.current = now;
+            }
+          } else {
+            // Kondisi Kembali Rapi: Reset waktu dan hentikan alarm seketika
+            unorganizedStartRef.current = null;
+            hasTriggeredAlarmRef.current = false;
+            alarmStartedAtRef.current = 0;
+            setTidakRapiDuration(0);
+            setIsAlarmPlaying(false);
+            stopAlertAudio();
+          }
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Deteksi manusia YOLO gagal';
+        setYoloError(msg);
+        const now = Date.now();
+        if (now - lastYoloErrorToastRef.current > 8000) {
+          lastYoloErrorToastRef.current = now;
+          showToast(
+            `${msg}. Pastikan backend Python terbaru (py -3.14 app_upload_modern.py) sudah dijalankan ulang.`,
+            'error'
+          );
+        }
       } finally {
         autoScanBusyRef.current = false;
       }
@@ -330,11 +408,19 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [isAutoScan, isCameraActive, isLoading, captureFrameToFile, modelMethod]);
+  }, [isAutoScan, isCameraActive, isLoading, captureFrameToFile, modelMethod, gateSessionId, showToast]);
 
   // Timer halus 100ms: hitung 0 -> alarmDuration, putar suara tanpa terpotong, lalu reset ke 0 lagi
   useEffect(() => {
-    if (!isCameraActive || lastScanStatus !== 'berantakan') {
+    if (!isCameraActive || lastScanStatus !== 'berantakan' || isGatePaused) {
+      if (isGatePaused) {
+        unorganizedStartRef.current = null;
+        hasTriggeredAlarmRef.current = false;
+        alarmStartedAtRef.current = 0;
+        if (isHumanPresent) {
+          stopAlertAudio();
+        }
+      }
       return;
     }
 
@@ -390,7 +476,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     return () => {
       window.clearInterval(tickerId);
     };
-  }, [isCameraActive, lastScanStatus, alarmDuration, isMuted, isAutoScan]);
+  }, [isCameraActive, lastScanStatus, alarmDuration, isMuted, isAutoScan, isGatePaused, isHumanPresent]);
 
   // Meluncurkan aplikasi Camo Studio desktop (OpenCV)
   const handleLaunchDesktopCamo = async () => {
@@ -407,14 +493,15 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     }
   };
 
-  const isTriggered = tidakRapiDuration >= alarmDuration || isAlarmPlaying;
-  const countdownRatio = Math.min(1.0, tidakRapiDuration / alarmDuration);
+  const displayTidakRapiDuration = isGatePaused ? 0 : tidakRapiDuration;
+  const displayIsAlarmPlaying = isHumanPresent ? false : isAlarmPlaying;
+  const isTriggered = displayTidakRapiDuration >= alarmDuration || displayIsAlarmPlaying;
+  const countdownRatio = Math.min(1.0, displayTidakRapiDuration / alarmDuration);
 
   return (
     <section className="bg-white/80 backdrop-blur-xl border border-emerald-200/70 rounded-2xl shadow-emerald-soft p-5 sm:p-6 flex flex-col justify-between gap-5 h-full min-h-[460px]">
-      {/* Hidden canvases for snapshotting & lightweight 64x64 motion detection */}
+      {/* Hidden canvas for snapshotting */}
       <canvas ref={canvasRef} className="hidden" />
-      <canvas ref={motionCanvasRef} className="hidden" />
 
       <div className="flex flex-col gap-4">
         {/* Header Section */}
@@ -435,28 +522,34 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                 className={`w-2 h-2 rounded-full ${
                   !isCameraActive
                     ? 'bg-slate-400'
-                    : isAutoScan && scanMotionState === 'moving'
+                    : yoloError
+                    ? 'bg-rose-500 animate-pulse'
+                    : personCount > 0 || scanGateState === 'person_present'
                     ? 'bg-amber-500 animate-pulse'
-                    : isAutoScan && scanMotionState === 'settling'
+                    : isAutoScan && scanGateState === 'waiting_exit'
                     ? 'bg-sky-500 animate-pulse'
-                    : isAutoScan && scanMotionState === 'idle'
+                    : isAutoScan && scanGateState === 'idle'
                     ? 'bg-emerald-500'
                     : 'bg-emerald-500 animate-pulse'
                 }`}
               />
               {!isCameraActive
                 ? 'Kamera Mati'
+                : yoloError
+                ? 'YOLO Offline (Restart Backend)'
                 : !isAutoScan
-                ? 'Video Siaga'
-                : scanMotionState === 'analyzing'
+                ? personCount > 0
+                  ? `Video Siaga • Manusia (${personCount})`
+                  : 'Video Siaga • YOLO Aktif'
+                : scanGateState === 'analyzing'
                 ? 'Memindai AI...'
-                : scanMotionState === 'moving'
-                ? 'Gerakan Terdeteksi'
-                : scanMotionState === 'settling'
-                ? 'Menunggu Stabil...'
-                : scanMotionState === 'idle'
-                ? 'Hemat CPU (Diam)'
-                : 'Auto-Scan Aktif'}
+                : scanGateState === 'person_present'
+                ? `Manusia Terdeteksi (${personCount}) • Tunda`
+                : scanGateState === 'waiting_exit'
+                ? `Manusia Keluar (${exitRemainingSec.toFixed(1)}s)...`
+                : scanGateState === 'idle'
+                ? 'YOLO Siaga (Kosong)'
+                : 'YOLO Memeriksa Awal...'}
             </span>
           </div>
         </div>
@@ -473,6 +566,14 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             muted
             className={isCameraActive ? 'w-full h-full object-cover rounded-xl' : 'hidden'}
           />
+          {isCameraActive && (
+            <HumanBoxOverlay
+              boxes={personBoxes}
+              frameWidth={frameSize.width}
+              frameHeight={frameSize.height}
+              fit="cover"
+            />
+          )}
           {!isCameraActive && (
             /* Tampilan Saat Kamera Belum Aktif */
             <div className="flex flex-col items-center justify-center gap-3 p-6 text-center">
@@ -557,7 +658,12 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                       <VolumeX className="w-3 h-3 text-slate-500" />
                       <span>Muted</span>
                     </span>
-                  ) : isAlarmPlaying ? (
+                  ) : isHumanPresent ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                      <VolumeX className="w-3.5 h-3.5 text-amber-700" />
+                      <span>Ditunda (Ada Manusia)</span>
+                    </span>
+                  ) : displayIsAlarmPlaying ? (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-600 text-white border border-red-500 animate-pulse shadow-sm shadow-red-500/30">
                       <Volume2 className="w-3.5 h-3.5" />
                       <span>ALARM AKTIF! MEMUTAR SUARA 🔊</span>
@@ -565,14 +671,14 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                   ) : isTriggered ? (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-300">
                       <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-                      <span>Terpicu ({tidakRapiDuration.toFixed(1)}s / {alarmDuration}s)</span>
+                      <span>Terpicu ({displayTidakRapiDuration.toFixed(1)}s / {alarmDuration}s)</span>
                     </span>
-                  ) : tidakRapiDuration > 0 ? (
+                  ) : displayTidakRapiDuration > 0 ? (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
                       <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
                       <span>
-                        Tidak Rapi: {tidakRapiDuration.toFixed(1)}s / {alarmDuration}s (Audio dlm{' '}
-                        {Math.max(0, alarmDuration - tidakRapiDuration).toFixed(1)}s)
+                        Tidak Rapi: {displayTidakRapiDuration.toFixed(1)}s / {alarmDuration}s (Audio dlm{' '}
+                        {Math.max(0, alarmDuration - displayTidakRapiDuration).toFixed(1)}s)
                       </span>
                     </span>
                   ) : (
@@ -587,7 +693,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             {/* Progress Bar Waktu Deteksi / Hitung Mundur Alarm (SELALU TAMPIL MESKIPUN RAPI) */}
             <div
               className={`w-full flex flex-col gap-1 pt-2 border-t ${
-                tidakRapiDuration > 0 && !isMuted
+                displayTidakRapiDuration > 0 && !isMuted
                   ? 'border-amber-200/60'
                   : 'border-emerald-200/70'
               }`}
@@ -596,7 +702,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                 className={`flex flex-wrap justify-between gap-1 text-[11px] font-semibold px-0.5 ${
                   isMuted
                     ? 'text-slate-600'
-                    : tidakRapiDuration > 0
+                    : displayTidakRapiDuration > 0
                     ? 'text-amber-900'
                     : lastScanStatus === 'rapi'
                     ? 'text-emerald-800'
@@ -606,15 +712,17 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                 <span>Hitung Mundur Alarm Notifikasi Mona:</span>
                 <span>
                   {isMuted
-                    ? `${tidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (Suara Muted)`
-                    : tidakRapiDuration > 0
+                    ? `${displayTidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (Suara Muted)`
+                    : isHumanPresent
+                    ? `0.0s / ${alarmDuration}s (Manusia Terdeteksi • Suara & Klasifikasi Ditunda)`
+                    : displayTidakRapiDuration > 0
                     ? countdownRatio >= 1.0
-                      ? `${tidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (${
-                          isAlarmPlaying ? 'Alarm Sedang Berbunyi!' : 'Mempersiapkan Siklus Baru...'
+                      ? `${displayTidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (${
+                          displayIsAlarmPlaying ? 'Alarm Sedang Berbunyi!' : 'Mempersiapkan Siklus Baru...'
                         })`
-                      : `${tidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (${Math.max(
+                      : `${displayTidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (${Math.max(
                           0,
-                          alarmDuration - tidakRapiDuration
+                          alarmDuration - displayTidakRapiDuration
                         ).toFixed(1)}s tersisa)`
                     : lastScanStatus === 'rapi'
                     ? `0.0s / ${alarmDuration}s (Penataan Rapi • Siaga)`
@@ -623,7 +731,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
               </div>
               <div
                 className={`w-full h-2 rounded-full overflow-hidden border ${
-                  lastScanStatus === 'rapi' && tidakRapiDuration === 0 && !isMuted
+                  lastScanStatus === 'rapi' && displayTidakRapiDuration === 0 && !isMuted
                     ? 'bg-emerald-100/80 border-emerald-200/80'
                     : 'bg-slate-200 border-slate-300/60'
                 }`}
@@ -633,7 +741,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
                     isMuted
                       ? 'bg-slate-400'
                       : countdownRatio >= 1.0
-                      ? isAlarmPlaying
+                      ? displayIsAlarmPlaying
                         ? 'bg-red-600 animate-pulse'
                         : 'bg-rose-600'
                       : countdownRatio > 0.6
@@ -712,9 +820,14 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
 
               <button
                 type="button"
+                disabled={isHumanPresent}
                 onClick={handleTestAudio}
-                title="Tes Bunyikan Audio Mona Sekarang"
-                className="p-2 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-900 transition flex items-center gap-1 cursor-pointer"
+                title={
+                  isHumanPresent
+                    ? 'Suara dinonaktifkan saat ada manusia terdeteksi di kamera'
+                    : 'Tes Bunyikan Audio Mona Sekarang'
+                }
+                className="p-2 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-900 transition flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Music className="w-4 h-4" />
               </button>
@@ -729,8 +842,11 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
               onClick={() => {
                 const next = !isAutoScan;
                 setIsAutoScan(next);
+                resetGateNextRef.current = true;
+                setScanGateState('initial');
                 if (!next) {
-                  setScanMotionState('initial');
+                  setPersonCount(0);
+                  setExitRemainingSec(0);
                 }
               }}
               className={`py-2 px-3 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-2 border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -780,7 +896,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       <div className="pt-3 border-t border-emerald-100 mt-3">
         <button
           type="button"
-          disabled={!isCameraActive || isLoading}
+          disabled={!isCameraActive || isLoading || isHumanPresent}
           onClick={handleManualCapture}
           className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-600 via-green-600 to-teal-500 hover:from-emerald-500 hover:via-green-500 hover:to-teal-400 active:scale-[0.99] text-white font-semibold text-sm shadow-md shadow-emerald-600/25 hover:shadow-emerald-glow transition-all duration-200 flex items-center justify-center gap-2.5 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
         >
@@ -788,6 +904,11 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             <>
               <RefreshCw className="w-4 h-4 animate-spin" />
               <span>Menganalisis Susunan Sepatu...</span>
+            </>
+          ) : isHumanPresent ? (
+            <>
+              <AlertTriangle className="w-4 h-4" />
+              <span>Manusia Terdeteksi • Klasifikasi &amp; Suara Ditunda</span>
             </>
           ) : (
             <>

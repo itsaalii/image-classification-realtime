@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Header } from './components/Header';
 import { UploadZone } from './components/UploadZone';
 import { CameraZone } from './components/CameraZone';
@@ -7,7 +7,7 @@ import { ResultCard } from './components/ResultCard';
 import { HistoryStrip } from './components/HistoryStrip';
 import type { AppMode, ModelMethod, PredictionResponse, HistoryItem, ModelInfo } from './types';
 import { classifyImage, fetchModelInfo } from './services/api';
-import { playAlertAudio } from './services/sound';
+import { playAlertAudio, stopAlertAudio } from './services/sound';
 import { CheckCircle2, AlertCircle, Info } from 'lucide-react';
 
 interface Toast {
@@ -68,13 +68,13 @@ export function App() {
     }
   }, [modelMethod]);
 
-  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+  const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     const id = `${Date.now()}-${Math.random()}`;
     setToasts((prev) => [...prev, { id, message, type }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3000);
-  };
+  }, []);
 
   // Fetch model metadata on mount
   useEffect(() => {
@@ -173,6 +173,9 @@ export function App() {
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menghubungi server klasifikasi';
+      if (msg.toLowerCase().includes('manusia')) {
+        stopAlertAudio();
+      }
       showToast(msg, 'error');
     } finally {
       setIsLoading(false);
@@ -207,6 +210,9 @@ export function App() {
       );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menghubungi server klasifikasi';
+      if (msg.toLowerCase().includes('manusia')) {
+        stopAlertAudio();
+      }
       showToast(msg, 'error');
     } finally {
       setIsLoading(false);

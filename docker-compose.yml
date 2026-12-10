@@ -6,6 +6,14 @@ services:
     container_name: shoesense-ai
     restart: unless-stopped
     ports:
-      - "8083:5000"
+      - "${SHOESENSE_PORT:-8083}:5000"
     environment:
       - TZ=Asia/Jakarta
+      - SHOESENSE_YOLO_MODEL=yolo11n.pt
+      - SHOESENSE_YOLO_CONF=0.25
+      - SHOESENSE_YOLO_IMGSZ=480
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Catatan: Untuk auto-discovery UDP broadcast ESP32 (port 4210) di Linux,
+    # Anda dapat mengaktifkan network_mode: host. Di Docker Desktop (Windows/macOS),
+    # hubungkan langsung melalui URL IP ESP32 (mis. http://192.168.x.x).

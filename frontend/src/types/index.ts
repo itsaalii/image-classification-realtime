@@ -1,5 +1,34 @@
 export type AppMode = 'image' | 'camera' | 'esp32';
 export type ModelMethod = 'ml' | 'dl';
+export type HumanGateState = 'initial' | 'idle' | 'person_present' | 'waiting_exit';
+
+export interface HumanBoundingBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  conf: number;
+}
+
+export interface HumanGateStatus {
+  state: HumanGateState;
+  previous_state?: HumanGateState;
+  triggered: boolean;
+  person_detected: boolean;
+  person_count: number;
+  max_confidence: number;
+  boxes: HumanBoundingBox[];
+  exit_remaining_sec: number;
+  detection_ms: number;
+  frame_width: number;
+  frame_height: number;
+}
+
+export interface HumanGateEvalResponse {
+  gate: HumanGateStatus;
+  predicted: boolean;
+  prediction: PredictionResponse | null;
+}
 
 export interface FeatureDictionary {
   [key: string]: number;
@@ -121,6 +150,13 @@ export interface ModelInfo {
   models?: {
     ml: MethodModelSummary;
     dl: MethodModelSummary;
+  };
+  yolo_human_gate?: {
+    available: boolean;
+    model_name?: string | null;
+    conf_threshold?: number | null;
+    imgsz?: number | null;
+    error?: string | null;
   };
 }
 

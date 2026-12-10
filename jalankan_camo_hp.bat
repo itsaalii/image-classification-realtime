@@ -19,5 +19,5 @@ echo   - [TAB]   : Beralih antara Camo Studio dan Webcam
 echo   - [Q/ESC] : Keluar dari aplikasi
 echo.
 echo Menjalankan aplikasi kamera Camo Studio...
-py -3.13 camo_kamera_hp.py %* || python camo_kamera_hp.py %*
+py -3.14 camo_kamera_hp.py %* || py -3.13 camo_kamera_hp.py %* || python camo_kamera_hp.py %*
 pause

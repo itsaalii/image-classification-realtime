@@ -6,7 +6,7 @@ services:
     container_name: shoesense-ai
     restart: unless-stopped
     ports:
-      - "${SHOESENSE_PORT:-8083}:5000"
+      - "8093:5000"
     environment:
       - TZ=Asia/Jakarta
       - SHOESENSE_YOLO_MODEL=yolo11n.pt

@@ -1,0 +1,164 @@
+# Klasifikasi Penataan Sepatu (Rapi vs Berantakan)
+
+Aplikasi dan pipeline machine learning klasikal (non-neural network) untuk mengklasifikasikan kondisi penataan sepatu menjadi `rapi` atau `berantakan` dari unggahan foto maupun kamera live.
+
+Repositori ini mencakup skrip pelatihan model, modul ekstraksi fitur bersama, server web Flask dengan antarmuka React 19, dan aplikasi kamera desktop untuk Camo Studio.
+
+---
+
+## Ringkasan Metode
+
+Sistem ini tidak menggunakan deep learning atau neural network. Seluruh fitur dihitung secara langsung dari piksel citra di [feature_extractor.py](feature_extractor.py), lalu diklasifikasikan oleh ensemble empat model klasikal yang dilatih di [train_pipeline.py](train_pipeline.py):
+
+- Support Vector Machine kernel RBF (`C=1.5`, `gamma='scale'`, bobot `2.0`)
+- Extra Trees (`n_estimators=200`, `max_depth=8`, `min_samples_leaf=3`, bobot `2.0`)
+- Gradient Boosting (`n_estimators=100`, `learning_rate=0.05`, `max_depth=3`, `min_samples_leaf=5`, `subsample=0.8`, bobot `1.5`)
+- Logistic Regression (`C=0.5`, bobot `1.0`)
+
+Prediksi menggunakan soft voting berbobot dengan ambang batas probabilitas `0.48` untuk kelas `rapi`.
+
+---
+
+## Mengapa Pipeline Diperbarui
+
+Pada versi sebelumnya (`24` fitur), evaluasi mencatat akurasi validasi silang `97.83%`, tetapi hasil deteksi pada kamera live sering meleset dan cenderung bias ke kondisi ruangan tertentu. Pemeriksaan kode dan dataset menunjukkan beberapa penyebab:
+
+1. Data augmentasi (`1.200` baris dari `300` foto) dibuat sebelum `StratifiedKFold`, dan terdapat `10` file duplikat identik (hash MD5 sama). Akibatnya, variasi dari foto yang sama ikut masuk ke fold validasi.
+2. Sebanyak `9` dari `24` fitur adalah statistik warna RGB global seluruh gambar, sehingga model banyak bergantung pada warna lantai dan pencahayaan ruangan di dataset.
+3. Foto dataset sebagian besar berasio `4:3`, sedangkan stream kamera web dan Camo Studio memakai resolusi `1280x720` (`16:9`). Resize langsung ke `512x512` menggepengkan bentuk objek pada feed kamera. Tiga foto di dataset juga memiliki tag rotasi EXIF yang sebelumnya tidak dinormalisasi saat pembacaan.
+4. `ExtraTrees` tanpa batas kedalaman dan `SVC(C=10.0)` menghasilkan akurasi training `100%` dan menghafal variasi spesifik data latih.
+
+Untuk memperbaikinya, duplikat MD5 disaring (`300` berkas menjadi `290` citra unik: `144` rapi dan `146` berantakan), pembacaan gambar dinormalisasi terhadap orientasi EXIF, input dipotong persegi di bagian tengah (`center-crop 1:1`) sebelum diubah ukurannya ke `256x256`, fitur RGB absolut diganti dengan `43` fitur orientasi dan tekstur, dan evaluasi dipindahkan ke `10-Fold StratifiedGroupKFold` berdasarkan grup lokasi/NIM (`164` grup) dengan augmentasi hanya di dalam fold latih.
+
+---
+
+## Alur Pemrosesan Citra dan 43 Fitur
+
+```
+Input (foto upload EXIF-transposed atau frame kamera 1280x720)
+  |
+  v
+Center-crop 1:1 dan resize ke 256x256
+  |
+  +--> Kanal HSV dan kontras CLAHE (3 fitur)
+  |
+  +--> GaussianBlur(3x3, sigma=0.6) + CLAHE(clipLimit=2.0, grid=8x8)
+         |
+         +--> GLCM 32-level pada d={1,3} dan sudut {0, 45, 90, 135} (9 fitur)
+         +--> Gradien Sobel, varians Laplacian, dan Canny adaptif (4 fitur)
+         +--> HOG 8-bin global dan varians kuadran 2x2 (11 fitur)
+         +--> Deteksi garis HoughLinesP dan kesejajaran sudut (4 fitur)
+         +--> Kontur eksternal, solidity convex hull, dan Hu moments (6 fitur)
+         +--> Keypoint SIFT dengan batas 300 fitur (6 fitur)
+  |
+  v
+Vektor 43 fitur -> StandardScaler (di-fit pada data latih) -> Soft Voting Ensemble
+```
+
+Rincian ke-43 fitur pada [feature_extractor.py](feature_extractor.py):
+
+- Pencahayaan dan kontras ternormalisasi (3 fitur): `hsv_sat_mean`, `hsv_sat_std`, `gray_clahe_std`.
+- Tekstur GLCM multi-arah (9 fitur): rata-rata serta selisih nilai ortogonal (`0`, `90` derajat) dan diagonal (`45`, `135` derajat) untuk `contrast`, `correlation`, `energy`, `homogeneity`, ditambah `glcm_entropy`.
+- Tepi struktural (4 fitur): `sobel_mean`, `sobel_std`, `laplacian_var`, dan `edge_density` dengan ambang Canny adaptif terhadap median intensitas citra.
+- Orientasi gradien HOG (11 fitur): `hog_entropy`, `hog_ortho_ratio`, delapan bin arah gradien (`hog_bin_0` sampai `hog_bin_7`), dan `hog_spatial_var` dari empat kuadran `2x2`.
+- Penyelarasan garis Hough (4 fitur): `hough_num_lines`, `hough_len_mean`, `hough_align_2fold`, dan `hough_align_4fold`.
+- Bentuk kontur dan momen Hu (6 fitur): `num_contours`, `contour_area_mean`, `contour_area_std`, `contour_solidity`, `hu_moment_1`, dan `hu_moment_2`.
+- Statistik keypoint SIFT (6 fitur): `sift_num_kp`, `sift_resp_mean`, `sift_resp_std`, `sift_size_mean`, `sift_size_std`, dan `sift_spatial_spread`.
+
+---
+
+## Hasil Evaluasi
+
+Pengujian dijalankan pada `290` citra unik tanpa kebocoran antar-grup maupun antara data latih dan validasi. Selain citra asli (`Clean`), fold validasi juga diuji terhadap simulasi kamera live (`SimLive`) berupa crop `16:9` ke `1280x720`, perubahan eksposur dan white balance acak, blur ringan, noise sensor, dan kompresi JPEG kualitas `85`.
+
+### Perbandingan dengan Model Lama (`StratifiedGroupKFold`)
+
+| Model | Akurasi Clean | ROC AUC Clean | Akurasi SimLive | ROC AUC SimLive |
+| :--- | :---: | :---: | :---: | :---: |
+| Model lama (`24` fitur, threshold `0.44`) | 83.25% | 0.9204 | 70.94% | 0.7894 |
+| Model baru (`43` fitur, threshold `0.48`) | 89.31% | 0.9395 | 87.93% | 0.9395 |
+
+### Metrik Model Terbaru ([train_pipeline.py](train_pipeline.py))
+
+Pada `10-Fold StratifiedGroupKFold` (`164` grup lokasi/NIM) dengan threshold `0.48`:
+
+- Data bersih (Clean OOF): akurasi `89.31%`, F1-score `0.8912`, ROC AUC `0.9395` (`berantakan`: precision `0.8859`, recall `0.9041`; `rapi`: precision `0.9007`, recall `0.8819`).
+- Simulasi kamera live (SimLive OOF): akurasi `87.93%`, F1-score `0.8736`, ROC AUC `0.9395` (`berantakan`: precision `0.8535`, recall `0.9178`; `rapi`: precision `0.9098`, recall `0.8403`).
+
+Pada `10-Fold StratifiedKFold` per citra unik (augmentasi tetap hanya di fold latih):
+
+- Data bersih: akurasi `88.62%`, ROC AUC `0.9490`.
+- Simulasi kamera live: akurasi `86.90%`.
+
+Akurasi tiap model dasar pada GroupCV Clean (`threshold=0.50`):
+
+- SVM RBF (`C=1.5`): akurasi `89.31%`, ROC AUC `0.9472`
+- Gradient Boosting: akurasi `84.48%`, ROC AUC `0.9167`
+- Logistic Regression (`C=0.5`): akurasi `83.45%`, ROC AUC `0.9137`
+- Extra Trees: akurasi `82.76%`, ROC AUC `0.9132`
+
+Akurasi pada seluruh data training final (`1.160` sampel augmentasi dari `290` citra unik) tercatat `98.62%`. Grafik evaluasi tersimpan di [evaluasi_model_augmentasi.png](evaluasi_model_augmentasi.png) dan [komparasi_evolusi_lengkap.png](komparasi_evolusi_lengkap.png).
+
+---
+
+## Struktur Direktori
+
+```
+image-classification/
+├── Citra/                                  # Dataset citra asli (rapi/ dan berantakan/)
+├── tangkapan_kamera/                       # Hasil snapshot dari aplikasi Camo Studio
+├── feature_extractor.py                    # Ekstraksi 43 fitur dan normalisasi input
+├── train_pipeline.py                       # Skrip training dan evaluasi GroupCV
+├── app_upload_modern.py                    # Server Flask REST API dan penyaji React UI
+├── camo_kamera_hp.py                       # Aplikasi kamera desktop OpenCV + alarm audio
+├── klasifikasi.ipynb                       # Notebook evaluasi pipeline 43 fitur
+├── main.ipynb                              # Notebook eksperimen sebelumnya (48 fitur)
+├── frontend/                               # Source React 19, TypeScript, Vite, Tailwind CSS
+├── model_terbaik_penataan_sepatu.pkl       # Bundle model aktif
+├── model_augmented_penataan_sepatu.pkl     # Salinan bundle model aktif
+├── hasil_ekstraksi_fitur_augmentasi.csv    # Cache 43 fitur (1.160 baris)
+├── evaluasi_model_augmentasi.png           # Kurva threshold, confusion matrix, dan ROC
+├── komparasi_evolusi_lengkap.png           # Grafik perbandingan model lama vs baru
+├── jalankan_upload_foto.bat                # Launcher Windows server web
+├── jalankan_camo_hp.bat                    # Launcher Windows Camo Studio
+├── Dockerfile & docker-compose.yml         # Konfigurasi container
+└── README.md
+```
+
+---
+
+## Cara Menjalankan
+
+### Melatih ulang model
+
+```bash
+py -3.13 train_pipeline.py
+```
+
+Perintah ini mengekstrak `43` fitur ke `hasil_ekstraksi_fitur_augmentasi.csv`, menjalankan validasi silang, memperbarui gambar grafik, dan menyimpan ulang berkas `.pkl`.
+
+### Menjalankan aplikasi web (upload foto dan kamera browser)
+
+```bash
+# Opsional jika mengubah frontend:
+cd frontend && npm install && npm run build && cd ..
+
+py -3.13 app_upload_modern.py
+```
+
+Di Windows, server juga dapat dijalankan lewat [jalankan_upload_foto.bat](jalankan_upload_foto.bat).
+
+### Menjalankan aplikasi desktop Camo Studio
+
+```bash
+py -3.13 camo_kamera_hp.py
+```
+
+Atau jalankan [jalankan_camo_hp.bat](jalankan_camo_hp.bat). Tombol kontrol di jendela kamera:
+
+- `SPACE`: bekukan frame dan simpan foto ke `tangkapan_kamera/`
+- `C`: sembunyikan atau tampilkan HUD serta garis panduan area tengah `1:1`
+- `+` / `-`: ubah durasi pemicu alarm saat status tidak rapi (detik)
+- `M` / `T`: matikan/nyalakan mute atau tes suara notifikasi
+- `TAB`: ganti indeks kamera
+- `Q` / `ESC`: keluar

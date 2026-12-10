@@ -1,0 +1,11 @@
+Metode,Kategori,Dimensi_Fitur,Clean_Acc,Clean_TTA_Acc,Clean_AUC,Clean_F1,SimLive_Acc,SimLive_AUC
+ViT-Small (IN-21k),Pure Vision Transformer (Global Attention),384,97.93,98.28,0.9987,0.9827,97.24,0.9944
+Swin-Tiny (IN-22k),Hierarchical Shifted-Window Transformer,768,98.28,97.93,0.9977,0.9793,96.55,0.9951
+ConvNeXt-Tiny (IN-22k),Modernized Pure-CNN,768,97.24,97.59,0.9951,0.9758,96.21,0.993
+ResNet-50,Deep Residual CNN,2048,96.21,97.24,0.9983,0.9728,96.55,0.9906
+MobileNetV3-Large,Lightweight CNN,1280,97.24,97.24,0.994,0.9724,93.79,0.9871
+DenseNet-121,Dense Feature-Reuse CNN,1024,97.93,96.9,0.9965,0.9689,96.55,0.9915
+DINOv2-Small (LVD-142M),Self-Supervised Foundation ViT,384,96.55,96.55,0.9956,0.9655,96.21,0.9882
+EfficientNet-B0,Compound-Scaled CNN,1280,97.24,96.55,0.9963,0.9655,93.79,0.9779
+Custom CNN (4-Block Conv2D From Scratch),Scratch CNN,128,93.45,93.45,0.9767,0.9338,86.55,0.9318
+"Classical ML Ensemble (SVM+ET+GB+LR, 43 Fitur)",Classical ML (Non-NN),43,89.31,89.31,0.9395,0.8912,87.93,0.9395

@@ -259,10 +259,6 @@ export function App() {
       `${res.is_rapi ? 'Penataan sepatu RAPI' : 'Penataan sepatu BERANTAKAN'}${ledNote}`,
       res.is_rapi ? 'success' : 'error'
     );
-
-    if (!res.is_rapi) {
-      playAlertAudio();
-    }
   };
 
   const handleClearInput = () => {

@@ -26,7 +26,12 @@ import {
   setEsp32Led,
 } from '../services/api';
 import { HumanBoxOverlay } from './HumanBoxOverlay';
-import { stopAlertAudio } from '../services/sound';
+import { useMonaAlarm } from '../hooks/useMonaAlarm';
+import {
+  AlarmStatusCard,
+  AlarmDurationControl,
+  AlarmAudioButtons,
+} from './MonaAlarmPanel';
 import type {
   Esp32DeviceInfo,
   Esp32StatusResponse,
@@ -92,9 +97,6 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [lastCaptureAt, setLastCaptureAt] = useState<string | null>(null);
 
-  // Status deteksi live
-  const [liveStatus, setLiveStatus] = useState<'rapi' | 'berantakan' | null>(null);
-
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const objectPreviewUrlRef = useRef<string | null>(null);
   const isStreamingRef = useRef<boolean>(false);
@@ -116,6 +118,24 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   const isHumanPresent =
     isStreaming &&
     (isPersonDetected || personCount > 0 || scanGateState === 'person_present');
+  const isGatePaused =
+    isHumanPresent ||
+    (isStreaming &&
+      isAutoScan &&
+      (scanGateState === 'waiting_exit' || scanGateState === 'analyzing'));
+
+  const alarm = useMonaAlarm({
+    isActive: isStreaming,
+    isAutoScan,
+    isHumanPresent,
+    isGatePaused,
+    showToast,
+  });
+  const {
+    onScanPrediction: onAlarmScanPrediction,
+    onHumanGateUpdate: onAlarmHumanGateUpdate,
+    resetAlarm,
+  } = alarm;
 
   useEffect(() => {
     isAutoScanRef.current = isAutoScan;
@@ -133,11 +153,6 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       // Abaikan jika localStorage tidak tersedia
     }
   }, [esp32Url]);
-
-  // Sinkronkan status deteksi jika ada hasil terbaru dari Snapshot
-  const syncStatusFromResult = useCallback((res: PredictionResponse) => {
-    setLiveStatus(res.is_rapi ? 'rapi' : 'berantakan');
-  }, []);
 
   const setObjectPreview = useCallback((blob: Blob) => {
     if (objectPreviewUrlRef.current) {
@@ -211,12 +226,13 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
       setYoloError(null);
       resetGateNextRef.current = true;
       void resetHumanGate(gateSessionId);
+      resetAlarm();
 
       if (preserveLastFrame && latestFrameBlobRef.current) {
         setObjectPreview(latestFrameBlobRef.current);
       }
     },
-    [setObjectPreview, gateSessionId]
+    [setObjectPreview, gateSessionId, resetAlarm]
   );
 
   // Bersihkan resource saat unmount
@@ -250,6 +266,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     if (isStreamingRef.current) return;
 
     const targetUrl = esp32UrlRef.current.trim() || DEFAULT_ESP32_URL;
+    resetAlarm();
     isStreamingRef.current = true;
     streamPausedRef.current = false;
     setIsStreaming(true);
@@ -333,7 +350,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     };
 
     void runLoop();
-  }, [drawBlobToCanvas, showToast, stopRealtimeStream]);
+  }, [drawBlobToCanvas, showToast, stopRealtimeStream, resetAlarm]);
 
   // Loop Deteksi Manusia YOLO (Kotak Bounding Box selalu aktif saat stream berjalan;
   // klasifikasi otomatis hanya dijalankan saat Auto-Scan aktif setelah manusia keluar)
@@ -374,6 +391,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
             evalRes.gate.person_count > 0 ||
             evalRes.gate.state === 'person_present'
         );
+        const gateWaitingNow = isAutoScan && evalRes.gate.state === 'waiting_exit';
 
         setYoloError(null);
         setIsPersonDetected(Boolean(evalRes.gate.person_detected));
@@ -386,14 +404,12 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
         setExitRemainingSec(evalRes.gate.exit_remaining_sec);
         setScanGateState(evalRes.gate.state);
 
-        if (humanNow) {
-          stopAlertAudio();
-        }
+        onAlarmHumanGateUpdate(humanNow, gateWaitingNow);
 
         if (!isAutoScan || humanNow || !evalRes.predicted || !evalRes.prediction) return;
 
         const res = evalRes.prediction;
-        syncStatusFromResult(res);
+        onAlarmScanPrediction(res.is_rapi);
 
         if (autoLedSync) {
           const desiredLed: 'on' | 'off' = res.is_rapi ? 'off' : 'on';
@@ -434,7 +450,18 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [isStreaming, isAutoScan, isLoading, autoLedSync, pauseStreamAndWait, syncStatusFromResult, modelMethod, gateSessionId, showToast]);
+  }, [
+    isStreaming,
+    isAutoScan,
+    isLoading,
+    autoLedSync,
+    pauseStreamAndWait,
+    modelMethod,
+    gateSessionId,
+    showToast,
+    onAlarmHumanGateUpdate,
+    onAlarmScanPrediction,
+  ]);
 
   const handleDiscover = async () => {
     setIsDiscovering(true);
@@ -588,7 +615,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
   // Ambil snapshot dari {ESP32_URL}/capture lewat backend Python, jalankan model, & kirim sinyal LED
   const handleCaptureAndPredict = async () => {
     if (isHumanPresent) {
-      stopAlertAudio();
+      alarm.stopAudioNow();
       showToast('Manusia terdeteksi di kamera ESP32 — klasifikasi dan suara ditunda hingga area kosong.', 'info');
       return;
     }
@@ -597,7 +624,7 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
     const resume = await pauseStreamAndWait();
     try {
       const res = await captureAndPredictEsp32(targetUrl, autoLedSync, modelMethod);
-      syncStatusFromResult(res);
+      alarm.onScanPrediction(res.is_rapi, { triggerImmediateIfInactive: true });
 
       if (res.esp32_url) {
         setEsp32Url(res.esp32_url);
@@ -907,29 +934,34 @@ export const Esp32Zone: React.FC<Esp32ZoneProps> = ({
           )}
         </div>
 
-        {/* Status Deteksi Live (muncul saat ada hasil / auto-scan) */}
-        {(liveStatus || isAutoScan) && (
-          <div className="p-3.5 rounded-xl bg-gradient-to-br from-emerald-50/80 via-white to-teal-50/50 border border-emerald-200/90 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-emerald-950">Status Penataan:</span>
-              {liveStatus === 'rapi' ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>RAPI</span>
-                </span>
-              ) : liveStatus === 'berantakan' ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold bg-rose-100 text-rose-800 border border-rose-300">
-                  <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-                  <span>BERANTAKAN</span>
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-medium bg-slate-100 text-slate-700 border border-slate-200">
-                  <span>Memindai...</span>
-                </span>
-              )}
-            </div>
-          </div>
-        )}
+        {/* Status Penataan & Hitung Mundur Alarm Notifikasi Mona */}
+        <AlarmStatusCard
+          isActive={isStreaming}
+          lastScanStatus={alarm.lastScanStatus}
+          lastScanTime={alarm.lastScanTime}
+          isMuted={alarm.isMuted}
+          isHumanPresent={isHumanPresent}
+          alarmDuration={alarm.alarmDuration}
+          displayTidakRapiDuration={alarm.displayTidakRapiDuration}
+          displayIsAlarmPlaying={alarm.displayIsAlarmPlaying}
+          isTriggered={alarm.isTriggered}
+          countdownRatio={alarm.countdownRatio}
+        />
+
+        {/* Pengaturan Durasi Alarm & Kontrol Suara Mona */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/70 text-xs">
+          <AlarmDurationControl
+            alarmDuration={alarm.alarmDuration}
+            onDecrease={alarm.decreaseAlarmDuration}
+            onIncrease={alarm.increaseAlarmDuration}
+          />
+          <AlarmAudioButtons
+            isMuted={alarm.isMuted}
+            isHumanPresent={isHumanPresent}
+            onToggleMute={alarm.handleToggleMute}
+            onTestAudio={alarm.handleTestAudio}
+          />
+        </div>
 
         {/* Toolbar Kontrol Kamera Realtime & Snapshot */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">

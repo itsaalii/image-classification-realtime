@@ -5,23 +5,18 @@ import {
   RefreshCw,
   Play,
   Square,
-  Volume2,
-  VolumeX,
-  Sliders,
   ExternalLink,
   Cpu,
   AlertTriangle,
-  CheckCircle2,
-  Music,
 } from 'lucide-react';
 import { evaluateHumanGate, launchCamoApp, resetHumanGate } from '../services/api';
 import { HumanBoxOverlay } from './HumanBoxOverlay';
+import { useMonaAlarm } from '../hooks/useMonaAlarm';
 import {
-  playAlertAudio,
-  stopAlertAudio,
-  setAlertAudioMuted,
-  isAlertAudioPlaying,
-} from '../services/sound';
+  AlarmStatusCard,
+  AlarmDurationControl,
+  AlarmAudioButtons,
+} from './MonaAlarmPanel';
 import type { PredictionResponse, ModelMethod, HumanGateState, HumanBoundingBox } from '../types';
 
 interface CameraZoneProps {
@@ -44,12 +39,6 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [isAutoScan, setIsAutoScan] = useState<boolean>(false);
-  const [alarmDuration, setAlarmDuration] = useState<number>(5.0); // Default 5 detik
-  const [isMuted, setIsMuted] = useState<boolean>(false);
-  const [tidakRapiDuration, setTidakRapiDuration] = useState<number>(0);
-  const [isAlarmPlaying, setIsAlarmPlaying] = useState<boolean>(false);
-  const [lastScanStatus, setLastScanStatus] = useState<'rapi' | 'berantakan' | null>(null);
-  const [lastScanTime, setLastScanTime] = useState<string | null>(null);
   const [scanGateState, setScanGateState] = useState<HumanGateState | 'analyzing'>('initial');
   const [isPersonDetected, setIsPersonDetected] = useState<boolean>(false);
   const [personCount, setPersonCount] = useState<number>(0);
@@ -68,9 +57,6 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     () => `web-camera-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
   const resetGateNextRef = useRef<boolean>(true);
-  const unorganizedStartRef = useRef<number | null>(null);
-  const hasTriggeredAlarmRef = useRef<boolean>(false);
-  const alarmStartedAtRef = useRef<number>(0);
 
   const isHumanPresent =
     isCameraActive &&
@@ -81,35 +67,25 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       isAutoScan &&
       (scanGateState === 'waiting_exit' || scanGateState === 'analyzing'));
 
-  const isHumanPresentRef = useRef<boolean>(false);
-  useEffect(() => {
-    isHumanPresentRef.current = isHumanPresent;
-  }, [isHumanPresent]);
+  const alarm = useMonaAlarm({
+    isActive: isCameraActive,
+    isAutoScan,
+    isHumanPresent,
+    isGatePaused,
+    showToast,
+  });
+  const {
+    onScanPrediction: onAlarmScanPrediction,
+    onHumanGateUpdate: onAlarmHumanGateUpdate,
+    resetAlarm,
+  } = alarm;
 
   // Sinkronisasi status deteksi saat ada hasil baru dari Jepret (Snapshot)
   useEffect(() => {
     if (latestResult) {
-      setLastScanStatus(latestResult.is_rapi ? 'rapi' : 'berantakan');
-      setLastScanTime(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-      if (latestResult.is_rapi || isHumanPresentRef.current) {
-        unorganizedStartRef.current = null;
-        hasTriggeredAlarmRef.current = false;
-        alarmStartedAtRef.current = 0;
-        setTidakRapiDuration(0);
-        setIsAlarmPlaying(false);
-        stopAlertAudio();
-      } else {
-        // Jika saat jepret terdeteksi berantakan, JANGAN hentikan/potong suara yang sedang berputar.
-        // Mulai timer dari 0 bila belum ada timer berjalan atau siklus sebelumnya sudah selesai.
-        if (!unorganizedStartRef.current && !isAlertAudioPlaying()) {
-          unorganizedStartRef.current = Date.now();
-          hasTriggeredAlarmRef.current = false;
-          alarmStartedAtRef.current = 0;
-          setTidakRapiDuration(0);
-        }
-      }
+      onAlarmScanPrediction(latestResult.is_rapi);
     }
-  }, [latestResult]);
+  }, [latestResult, onAlarmScanPrediction]);
 
   // Deteksi daftar kamera yang tersedia di perangkat
   const fetchDevices = useCallback(async () => {
@@ -146,12 +122,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     autoScanBusyRef.current = false;
     resetGateNextRef.current = true;
     void resetHumanGate(gateSessionId);
-    setTidakRapiDuration(0);
-    unorganizedStartRef.current = null;
-    hasTriggeredAlarmRef.current = false;
-    alarmStartedAtRef.current = 0;
-    stopAlertAudio();
-    setIsAlarmPlaying(false);
+    resetAlarm();
 
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
@@ -162,7 +133,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     }
     setIsCameraActive(false);
     showToast('Kamera dimatikan. Riwayat deteksi terakhir tetap tersimpan.', 'info');
-  }, [showToast, gateSessionId]);
+  }, [showToast, gateSessionId, resetAlarm]);
 
   // Menyalakan stream kamera
   const startCamera = async (overrideDeviceId?: string) => {
@@ -206,7 +177,6 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
   // Bersihkan kamera saat unmount
   useEffect(() => {
     return () => {
-      stopAlertAudio();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
@@ -246,8 +216,7 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
   // Handler klik tombol manual "Jepret & Analisis"
   const handleManualCapture = async () => {
     if (isHumanPresent) {
-      stopAlertAudio();
-      setIsAlarmPlaying(false);
+      alarm.stopAudioNow();
       showToast('Manusia terdeteksi di kamera — klasifikasi dan suara ditunda hingga area kosong.', 'info');
       return;
     }
@@ -257,39 +226,6 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       return;
     }
     await onCaptureFrame(file);
-  };
-
-  // Tes putar audio alert (dengan anti-dobel)
-  const handleTestAudio = () => {
-    if (isHumanPresent) {
-      stopAlertAudio();
-      setIsAlarmPlaying(false);
-      showToast('Manusia terdeteksi di kamera — suara dinonaktifkan saat ada manusia.', 'info');
-      return;
-    }
-    const played = playAlertAudio();
-    if (played) {
-      setIsAlarmPlaying(true);
-      showToast('Memutar suara notifikasi alarm Mona...', 'info');
-      // Reset status bermain setelah selesai
-      setTimeout(() => {
-        setIsAlarmPlaying(isAlertAudioPlaying());
-      }, 5000);
-    } else {
-      showToast('Suara alarm sedang aktif berputar.', 'info');
-    }
-  };
-
-  const handleToggleMute = () => {
-    const nextMuted = !isMuted;
-    setIsMuted(nextMuted);
-    setAlertAudioMuted(nextMuted);
-    if (nextMuted) {
-      setIsAlarmPlaying(false);
-      showToast('Suara alarm dinonaktifkan (Mute).', 'info');
-    } else {
-      showToast('Suara alarm diaktifkan kembali.', 'success');
-    }
   };
 
   // Loop Deteksi Manusia YOLO (Kotak Bounding Box selalu aktif saat kamera menyala;
@@ -348,45 +284,10 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
         setExitRemainingSec(evalRes.gate.exit_remaining_sec);
         setScanGateState(evalRes.gate.state);
 
-        if (humanNow || gateWaitingNow) {
-          unorganizedStartRef.current = null;
-          hasTriggeredAlarmRef.current = false;
-          alarmStartedAtRef.current = 0;
-          setTidakRapiDuration(0);
-          if (humanNow) {
-            stopAlertAudio();
-            setIsAlarmPlaying(false);
-          }
-        }
+        onAlarmHumanGateUpdate(humanNow, gateWaitingNow);
 
         if (isAutoScan && !humanNow && evalRes.predicted && evalRes.prediction) {
-          const isRapi = evalRes.prediction.is_rapi;
-
-          // Update status deteksi secara real-time
-          setLastScanStatus(isRapi ? 'rapi' : 'berantakan');
-          setLastScanTime(
-            new Date().toLocaleTimeString('id-ID', {
-              hour: '2-digit',
-              minute: '2-digit',
-              second: '2-digit',
-            })
-          );
-
-          const now = Date.now();
-          if (!isRapi) {
-            // Kondisi Tidak Rapi: mulai timer bila belum berjalan & audio tidak sedang aktif
-            if (!unorganizedStartRef.current && !hasTriggeredAlarmRef.current && !isAlertAudioPlaying()) {
-              unorganizedStartRef.current = now;
-            }
-          } else {
-            // Kondisi Kembali Rapi: Reset waktu dan hentikan alarm seketika
-            unorganizedStartRef.current = null;
-            hasTriggeredAlarmRef.current = false;
-            alarmStartedAtRef.current = 0;
-            setTidakRapiDuration(0);
-            setIsAlarmPlaying(false);
-            stopAlertAudio();
-          }
+          onAlarmScanPrediction(evalRes.prediction.is_rapi);
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Deteksi manusia YOLO gagal';
@@ -408,75 +309,17 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [isAutoScan, isCameraActive, isLoading, captureFrameToFile, modelMethod, gateSessionId, showToast]);
-
-  // Timer halus 100ms: hitung 0 -> alarmDuration, putar suara tanpa terpotong, lalu reset ke 0 lagi
-  useEffect(() => {
-    if (!isCameraActive || lastScanStatus !== 'berantakan' || isGatePaused) {
-      if (isGatePaused) {
-        unorganizedStartRef.current = null;
-        hasTriggeredAlarmRef.current = false;
-        alarmStartedAtRef.current = 0;
-        if (isHumanPresent) {
-          stopAlertAudio();
-        }
-      }
-      return;
-    }
-
-    if (isAutoScan && !unorganizedStartRef.current && !hasTriggeredAlarmRef.current && !isAlertAudioPlaying()) {
-      unorganizedStartRef.current = Date.now();
-    }
-
-    const tickerId = window.setInterval(() => {
-      if (!unorganizedStartRef.current) {
-        setIsAlarmPlaying(isAlertAudioPlaying());
-        return;
-      }
-
-      const now = Date.now();
-      const elapsedSec = (now - unorganizedStartRef.current) / 1000;
-
-      if (elapsedSec < alarmDuration) {
-        setTidakRapiDuration(elapsedSec);
-        setIsAlarmPlaying(isAlertAudioPlaying());
-        return;
-      }
-
-      // Waktu mencapai target (alarmDuration)
-      setTidakRapiDuration(alarmDuration);
-
-      if (!hasTriggeredAlarmRef.current) {
-        hasTriggeredAlarmRef.current = true;
-        alarmStartedAtRef.current = now;
-        if (!isMuted) {
-          playAlertAudio();
-          setIsAlarmPlaying(true);
-        }
-        return;
-      }
-
-      // Tunggu hingga audio selesai berputar (jangan dipotong), baru reset ke 0 untuk deteksi berikutnya
-      const playing = isAlertAudioPlaying();
-      setIsAlarmPlaying(playing);
-      const sinceTrigger = now - alarmStartedAtRef.current;
-
-      if (!playing && (isMuted ? sinceTrigger >= 500 : sinceTrigger >= 800)) {
-        hasTriggeredAlarmRef.current = false;
-        alarmStartedAtRef.current = 0;
-        setTidakRapiDuration(0);
-        if (isAutoScan) {
-          unorganizedStartRef.current = Date.now();
-        } else {
-          unorganizedStartRef.current = null;
-        }
-      }
-    }, 100);
-
-    return () => {
-      window.clearInterval(tickerId);
-    };
-  }, [isCameraActive, lastScanStatus, alarmDuration, isMuted, isAutoScan, isGatePaused, isHumanPresent]);
+  }, [
+    isAutoScan,
+    isCameraActive,
+    isLoading,
+    captureFrameToFile,
+    modelMethod,
+    gateSessionId,
+    showToast,
+    onAlarmHumanGateUpdate,
+    onAlarmScanPrediction,
+  ]);
 
   // Meluncurkan aplikasi Camo Studio desktop (OpenCV)
   const handleLaunchDesktopCamo = async () => {
@@ -492,11 +335,6 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
       showToast('Gagal menghubungi backend untuk membuka Camo Studio.', 'error');
     }
   };
-
-  const displayTidakRapiDuration = isGatePaused ? 0 : tidakRapiDuration;
-  const displayIsAlarmPlaying = isHumanPresent ? false : isAlarmPlaying;
-  const isTriggered = displayTidakRapiDuration >= alarmDuration || displayIsAlarmPlaying;
-  const countdownRatio = Math.min(1.0, displayTidakRapiDuration / alarmDuration);
 
   return (
     <section className="bg-white/80 backdrop-blur-xl border border-emerald-200/70 rounded-2xl shadow-emerald-soft p-5 sm:p-6 flex flex-col justify-between gap-5 h-full min-h-[460px]">
@@ -617,142 +455,18 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             ========================================================================= */}
         <div className="flex flex-col gap-3">
           {/* 1. KARTU STATUS PENATAAN & BAR DETEKSI */}
-          <div className="p-4 rounded-2xl bg-gradient-to-br from-emerald-50/80 via-white to-teal-50/50 border border-emerald-200/90 shadow-sm flex flex-col gap-3">
-            {/* Baris Status Atas: Status Kerapian & Notifikasi Suara */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {/* Status Deteksi Susunan */}
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-emerald-950">Status Penataan:</span>
-                {lastScanStatus === 'rapi' ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 shadow-2xs">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                    <span>RAPI (Teratur)</span>
-                  </span>
-                ) : lastScanStatus === 'berantakan' ? (
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-300 shadow-2xs ${
-                      isCameraActive ? 'animate-pulse' : ''
-                    }`}
-                  >
-                    <AlertTriangle className="w-4 h-4 text-rose-600" />
-                    <span>TIDAK RAPI (Berantakan)</span>
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200">
-                    <span>Siaga Pemindaian</span>
-                  </span>
-                )}
-                {lastScanTime && (
-                  <span className="text-[11px] font-medium text-emerald-800/70">
-                    ({!isCameraActive ? 'Terakhir ' : ''}
-                    {lastScanTime})
-                  </span>
-                )}
-              </div>
-
-                {/* Status Notifikasi Suara Mona */}
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-emerald-950">Notifikasi Suara:</span>
-                  {isMuted ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-300">
-                      <VolumeX className="w-3 h-3 text-slate-500" />
-                      <span>Muted</span>
-                    </span>
-                  ) : isHumanPresent ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                      <VolumeX className="w-3.5 h-3.5 text-amber-700" />
-                      <span>Ditunda (Ada Manusia)</span>
-                    </span>
-                  ) : displayIsAlarmPlaying ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-600 text-white border border-red-500 animate-pulse shadow-sm shadow-red-500/30">
-                      <Volume2 className="w-3.5 h-3.5" />
-                      <span>ALARM AKTIF! MEMUTAR SUARA 🔊</span>
-                    </span>
-                  ) : isTriggered ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-300">
-                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-                      <span>Terpicu ({displayTidakRapiDuration.toFixed(1)}s / {alarmDuration}s)</span>
-                    </span>
-                  ) : displayTidakRapiDuration > 0 ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                      <span>
-                        Tidak Rapi: {displayTidakRapiDuration.toFixed(1)}s / {alarmDuration}s (Audio dlm{' '}
-                        {Math.max(0, alarmDuration - displayTidakRapiDuration).toFixed(1)}s)
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-100/70 text-emerald-800 border border-emerald-300/70">
-                      <Volume2 className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Siaga (Target: {alarmDuration}s)</span>
-                    </span>
-                  )}
-                </div>
-            </div>
-
-            {/* Progress Bar Waktu Deteksi / Hitung Mundur Alarm (SELALU TAMPIL MESKIPUN RAPI) */}
-            <div
-              className={`w-full flex flex-col gap-1 pt-2 border-t ${
-                displayTidakRapiDuration > 0 && !isMuted
-                  ? 'border-amber-200/60'
-                  : 'border-emerald-200/70'
-              }`}
-            >
-              <div
-                className={`flex flex-wrap justify-between gap-1 text-[11px] font-semibold px-0.5 ${
-                  isMuted
-                    ? 'text-slate-600'
-                    : displayTidakRapiDuration > 0
-                    ? 'text-amber-900'
-                    : lastScanStatus === 'rapi'
-                    ? 'text-emerald-800'
-                    : 'text-emerald-900/75'
-                }`}
-              >
-                <span>Hitung Mundur Alarm Notifikasi Mona:</span>
-                <span>
-                  {isMuted
-                    ? `${displayTidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (Suara Muted)`
-                    : isHumanPresent
-                    ? `0.0s / ${alarmDuration}s (Manusia Terdeteksi • Suara & Klasifikasi Ditunda)`
-                    : displayTidakRapiDuration > 0
-                    ? countdownRatio >= 1.0
-                      ? `${displayTidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (${
-                          displayIsAlarmPlaying ? 'Alarm Sedang Berbunyi!' : 'Mempersiapkan Siklus Baru...'
-                        })`
-                      : `${displayTidakRapiDuration.toFixed(1)}s / ${alarmDuration}s (${Math.max(
-                          0,
-                          alarmDuration - displayTidakRapiDuration
-                        ).toFixed(1)}s tersisa)`
-                    : lastScanStatus === 'rapi'
-                    ? `0.0s / ${alarmDuration}s (Penataan Rapi • Siaga)`
-                    : `0.0s / ${alarmDuration}s (${isCameraActive ? 'Siaga Pemindaian' : 'Kamera Mati'})`}
-                </span>
-              </div>
-              <div
-                className={`w-full h-2 rounded-full overflow-hidden border ${
-                  lastScanStatus === 'rapi' && displayTidakRapiDuration === 0 && !isMuted
-                    ? 'bg-emerald-100/80 border-emerald-200/80'
-                    : 'bg-slate-200 border-slate-300/60'
-                }`}
-              >
-                <div
-                  className={`h-full transition-all duration-100 ${
-                    isMuted
-                      ? 'bg-slate-400'
-                      : countdownRatio >= 1.0
-                      ? displayIsAlarmPlaying
-                        ? 'bg-red-600 animate-pulse'
-                        : 'bg-rose-600'
-                      : countdownRatio > 0.6
-                      ? 'bg-amber-500'
-                      : 'bg-emerald-500'
-                  }`}
-                  style={{ width: `${countdownRatio * 100}%` }}
-                />
-              </div>
-            </div>
-          </div>
+          <AlarmStatusCard
+            isActive={isCameraActive}
+            lastScanStatus={alarm.lastScanStatus}
+            lastScanTime={alarm.lastScanTime}
+            isMuted={alarm.isMuted}
+            isHumanPresent={isHumanPresent}
+            alarmDuration={alarm.alarmDuration}
+            displayTidakRapiDuration={alarm.displayTidakRapiDuration}
+            displayIsAlarmPlaying={alarm.displayIsAlarmPlaying}
+            isTriggered={alarm.isTriggered}
+            countdownRatio={alarm.countdownRatio}
+          />
 
           {/* 2. PENGATURAN KAMERA & DURASI ALARM */}
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/70 text-xs">
@@ -779,58 +493,22 @@ export const CameraZone: React.FC<CameraZoneProps> = ({
             </div>
 
             {/* Pengaturan Durasi Alarm (Col 4) */}
-            <div className="sm:col-span-4 flex items-center gap-2">
-              <Sliders className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-              <span className="font-semibold text-emerald-950 shrink-0">Durasi Alarm:</span>
-              <div className="flex items-center gap-1 bg-white border border-emerald-200 rounded-lg p-0.5 shadow-2xs">
-                <button
-                  type="button"
-                  onClick={() => setAlarmDuration((prev) => Math.max(1, prev - 1))}
-                  title="Kurangi durasi 1 detik"
-                  className="w-6 h-6 flex items-center justify-center rounded hover:bg-emerald-100 text-emerald-800 font-bold transition cursor-pointer"
-                >
-                  -
-                </button>
-                <span className="px-2 font-bold text-emerald-950">{alarmDuration}s</span>
-                <button
-                  type="button"
-                  onClick={() => setAlarmDuration((prev) => Math.min(30, prev + 1))}
-                  title="Tambah durasi 1 detik"
-                  className="w-6 h-6 flex items-center justify-center rounded hover:bg-emerald-100 text-emerald-800 font-bold transition cursor-pointer"
-                >
-                  +
-                </button>
-              </div>
+            <div className="sm:col-span-4 flex items-center">
+              <AlarmDurationControl
+                alarmDuration={alarm.alarmDuration}
+                onDecrease={alarm.decreaseAlarmDuration}
+                onIncrease={alarm.increaseAlarmDuration}
+              />
             </div>
 
             {/* Tombol Mute & Tes Suara (Col 2) */}
-            <div className="sm:col-span-2 flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={handleToggleMute}
-                title={isMuted ? 'Nyalakan Suara Alarm' : 'Matikan Suara Alarm (Mute)'}
-                className={`p-2 rounded-lg border transition cursor-pointer ${
-                  isMuted
-                    ? 'bg-rose-50 border-rose-300 text-rose-700'
-                    : 'bg-white border-emerald-200 text-emerald-800 hover:bg-emerald-50'
-                }`}
-              >
-                {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-
-              <button
-                type="button"
-                disabled={isHumanPresent}
-                onClick={handleTestAudio}
-                title={
-                  isHumanPresent
-                    ? 'Suara dinonaktifkan saat ada manusia terdeteksi di kamera'
-                    : 'Tes Bunyikan Audio Mona Sekarang'
-                }
-                className="p-2 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-50 hover:text-emerald-900 transition flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <Music className="w-4 h-4" />
-              </button>
+            <div className="sm:col-span-2">
+              <AlarmAudioButtons
+                isMuted={alarm.isMuted}
+                isHumanPresent={isHumanPresent}
+                onToggleMute={alarm.handleToggleMute}
+                onTestAudio={alarm.handleTestAudio}
+              />
             </div>
           </div>
 
